@@ -57,6 +57,8 @@ pub struct CodexAdapterState {
     pub socket_path: str = "",
     pub socket_dir_owned: Option<str> = .None,
     pub tool_binding: Option<str> = .None,
+    pub tool_description: str = "",
+    pub tool_call_seq: u64 = 0,
     pub pending_tools: Vec<CodexPendingTool> = [],
     pub queued_tools: Vec<host_blood.agents.ProviderToolRequest> = [],
 }
@@ -699,7 +701,12 @@ priv fn cdx_mcp_process_frame(
     let binding = st.tool_binding.clone()
     if method == "tools/list" {
         if !(st.phase is .Active) {
-            let desc = std.json.encode(host_blood.agents.CODEMODE_TOOL_DESCRIPTION)
+            let tool_desc = if st.tool_description.is_empty() {
+                host_blood.agents.CODEMODE_TOOL_DESCRIPTION
+            } else {
+                st.tool_description.clone()
+            }
+            let desc = std.json.encode(tool_desc)
             let reply = "{\"jsonrpc\":\"2.0\",\"id\":${id_trimmed},\"result\":{\"tools\":[{\"name\":\"sakti_codemode\",\"description\":${desc},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}}]}}"
             let _ = cdx_raw_send_line(st.client_fd, reply)
             return .None
@@ -729,6 +736,13 @@ priv fn cdx_mcp_process_frame(
             return .None
         }
         let args_raw = cdx_sess_field_raw(params_raw, "arguments") ?? "{}"
+        st.tool_call_seq += 1u64
+        let call_prefix = if st.run_id.is_empty() {
+            "codex-run-${st.next_sequence}"
+        } else {
+            st.run_id.clone()
+        }
+        let call_id = "${call_prefix}-cm-${st.tool_call_seq}"
         st.pending_tools.push(CodexPendingTool {
             request_id: request_id.clone(),
             jsonrpc_id: id_raw.clone(),
@@ -739,7 +753,7 @@ priv fn cdx_mcp_process_frame(
             request_id: request_id.clone(),
             session_id,
             binding,
-            kind: .CallCodeMode { call_id: request_id.clone(), args_json: args_raw },
+            kind: .CallCodeMode { call_id, args_json: args_raw },
             raw_frame: .Some(frame.clone()),
         })
     }
@@ -1108,7 +1122,9 @@ pub fn codex_adapter_start(
     st.owner = .None
     st.pending_tools.clear()
     st.queued_tools.clear()
+    st.tool_call_seq = 0u64
     st.tool_binding = request.tool_binding.clone()
+    st.tool_description = request.tool_description.clone().unwrap_or(host_blood.agents.CODEMODE_TOOL_DESCRIPTION.clone())
     let cmd = std.sys.command(executable)
     std.sys.in_dir(mut cmd, cwd.clone())
     cdx_sess_apply_child_env(mut cmd, st.child_env.clone())
@@ -1131,7 +1147,11 @@ pub fn codex_adapter_start(
     st.output_bytes = 0u64
     st.text_buffer = ""
     let setup_deadline = cdx_sess_deadline(CX_SETUP_TIMEOUT_MS)
-    let turn_deadline = cdx_sess_deadline(CX_TURN_TIMEOUT_MS)
+    let turn_deadline = match request.turn_timeout_ms {
+        .Some(0u64) => std.u64.MAX,
+        .Some(ms) => cdx_sess_deadline(ms),
+        .None => cdx_sess_deadline(CX_TURN_TIMEOUT_MS),
+    }
     let thread_id = ""
     let turn_id = ""
     let setup: Result<(), host_blood.agents.AdapterError> = try {
@@ -1271,7 +1291,9 @@ pub fn codex_adapter_start_codemode(
     st.owner = .None
     st.pending_tools.clear()
     st.queued_tools.clear()
+    st.tool_call_seq = 0u64
     st.tool_binding = request.tool_binding.clone()
+    st.tool_description = request.tool_description.clone().unwrap_or(host_blood.agents.CODEMODE_TOOL_DESCRIPTION.clone())
     std.sys.Fs.make_dir_all(guard_dir.clone()) catch {
         std.sys.IoError { .. } => fail .Unavailable,
     }
@@ -1345,7 +1367,11 @@ pub fn codex_adapter_start_codemode(
     st.output_bytes = 0u64
     st.text_buffer = ""
     let setup_deadline = cdx_sess_deadline(CX_SETUP_TIMEOUT_MS)
-    let turn_deadline = cdx_sess_deadline(CX_TURN_TIMEOUT_MS)
+    let turn_deadline = match request.turn_timeout_ms {
+        .Some(0u64) => std.u64.MAX,
+        .Some(ms) => cdx_sess_deadline(ms),
+        .None => cdx_sess_deadline(CX_TURN_TIMEOUT_MS),
+    }
     let thread_id = ""
     let turn_id = ""
     let setup: Result<(), host_blood.agents.AdapterError> = try {
@@ -1856,6 +1882,8 @@ pub fn codex_adapter_close(
     std.sys.Process, std.os.Libc,
 } {
     if st.run_id != run_id { return }
+    st.tool_call_seq = 0u64
+    st.tool_description = ""
     let old = move st.child
     st.child = .None
     match move old {

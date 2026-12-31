@@ -356,7 +356,9 @@ priv fn parse_run_cfg(spec: AgentSpec) -> RunCfg {
     let idle_timeout: bool = timeout_mode is .IdleMs(_)
     let timeout_ms: u64 = match timeout_mode {
         .TotalMs(ms) => {
-            if spec.grant is .Some(g) && g.timeout_ms > 0u64 && g.timeout_ms < ms {
+            if ms == 0u64 {
+                0u64
+            } else if spec.grant is .Some(g) && g.timeout_ms > 0u64 && g.timeout_ms < ms {
                 g.timeout_ms
             } else {
                 ms
@@ -390,7 +392,7 @@ priv fn step_before_poll(
     if !(top_action is .Continue) {
         return .Some(observer_outcome(trace, top_action, run_id, reply_acc.text.clone(), reply_acc.truncated))
     }
-    if std.sys.Clock.now() >= deadline_ns {
+    if deadline_ns != std.u64.MAX && std.sys.Clock.now() >= deadline_ns {
         return .Some(timed_out_outcome(trace, run_id, reply_acc.text.clone()))
     }
     if cfg.max_frames is .Some(limit) && frames >= limit {
@@ -493,13 +495,17 @@ priv fn prepare_tool_call(
         return .Done(failed_outcome(trace, run_id, code, reply_acc.text.clone()))
     }
     let now_ns: u64 = std.sys.Clock.now()
-    if now_ns >= deadline_ns {
+    if deadline_ns != std.u64.MAX && now_ns >= deadline_ns {
         return .Done(timed_out_outcome(trace, run_id, reply_acc.text.clone()))
     }
     let .Some(turn_grant) = grant.clone() else {
         return .Done(failed_outcome(trace, run_id, "tool_not_permitted", reply_acc.text.clone()))
     }
-    turn_grant.timeout_ms = (deadline_ns - now_ns) / 1_000_000u64
+    if deadline_ns != std.u64.MAX {
+        turn_grant.timeout_ms = (deadline_ns - now_ns) / 1_000_000u64
+    } else if turn_grant.timeout_ms == 0u64 {
+        turn_grant.timeout_ms = 60_000u64
+    }
     .Ready { turn_grant: turn_grant, call_started_ns: std.sys.Clock.now() }
 }
 
@@ -535,8 +541,8 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
     let cfg: RunCfg = parse_run_cfg(spec)
     let binding: str = spec.binding.clone()
     let close_on_exit: bool = spec.close_on_exit
-    let reset_ledger_deadline: bool = spec.policy.reset_ledger_deadline_per_call
-    let deadline_ns: u64 = trace.started_ns + cfg.timeout_ns
+    let reset_ledger_deadline: bool = spec.policy.reset_ledger_deadline_per_call || cfg.timeout_ns == 0u64
+    let deadline_ns: u64 = if cfg.timeout_ns == 0u64 { std.u64.MAX } else { trace.started_ns + cfg.timeout_ns }
 
     let run_id: str = match spec.existing_run_id.clone() {
         .Some(id) => id,
@@ -565,7 +571,7 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
             if !(update is .Usage(_)) {
                 frames += 1u64
             }
-            if cfg.idle_timeout {
+            if cfg.idle_timeout && cfg.timeout_ns > 0u64 {
                 deadline_ns = std.sys.Clock.now() + cfg.timeout_ns
             }
         }
@@ -620,7 +626,7 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
                 ) is .Some(done) {
                     return done
                 }
-                if cfg.idle_timeout {
+                if cfg.idle_timeout && cfg.timeout_ns > 0u64 {
                     deadline_ns = std.sys.Clock.now() + cfg.timeout_ns
                 }
             },
@@ -642,8 +648,8 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
                     list_method: host_blood.agents.LIST_METHOD,
                     call_method: host_blood.agents.CALL_METHOD,
                 }
-                let (next_ledger, tool_reply) = host_blood.agents.answer_tool_request(
-                    transport, turn_grant, move ledger, req.clone(), std.sys.Clock.now() / 1_000_000u64,
+                let (next_ledger, tool_reply) = host_blood.agents.answer_tool_request_with_description(
+                    transport, turn_grant, move ledger, req.clone(), std.sys.Clock.now() / 1_000_000u64, spec.request.tool_description.clone(),
                 )
                 ledger = next_ledger
                 host_blood.agents.AcpReply.reply_tool(run_id.clone(), tool_reply.clone()) catch {
@@ -668,7 +674,7 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
                 ) is .Some(done) {
                     return done
                 }
-                if cfg.idle_timeout {
+                if cfg.idle_timeout && cfg.timeout_ns > 0u64 {
                     deadline_ns = std.sys.Clock.now() + cfg.timeout_ns
                 }
             },
@@ -686,7 +692,7 @@ pub fn run_agent_tool_free(spec: AgentSpec) -> AgentOutcome needs {
     let cfg: RunCfg = parse_run_cfg(spec)
     let tool_deny_code: str = cfg.tool_fail_code.clone().unwrap_or("tool_not_permitted")
     let close_on_exit: bool = spec.close_on_exit
-    let deadline_ns: u64 = trace.started_ns + cfg.timeout_ns
+    let deadline_ns: u64 = if cfg.timeout_ns == 0u64 { std.u64.MAX } else { trace.started_ns + cfg.timeout_ns }
 
     let run_id: str = match spec.existing_run_id.clone() {
         .Some(id) => id,
@@ -713,7 +719,7 @@ pub fn run_agent_tool_free(spec: AgentSpec) -> AgentOutcome needs {
             if !(update is .Usage(_)) {
                 frames += 1u64
             }
-            if cfg.idle_timeout {
+            if cfg.idle_timeout && cfg.timeout_ns > 0u64 {
                 deadline_ns = std.sys.Clock.now() + cfg.timeout_ns
             }
         }

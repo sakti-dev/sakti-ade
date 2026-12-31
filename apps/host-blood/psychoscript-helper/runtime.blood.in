@@ -381,11 +381,40 @@ priv fn ps_build_wrapped_script(allowed: Vec<str>, code: str) -> str {
         prelude.push("const ${ns}=Object.freeze({${std.text.join(entries, ",")}});")
     }
     if has_tool_search {
-        prelude.push("const api=Object.freeze((q)=>{const query=typeof q==='string'?q:(q&&typeof q.query==='string'?q.query:'');return tool_search({query:query});});")
+        prelude.push("const api=Object.freeze((q)=>{const query=typeof q==='string'?q:(q&&typeof q.query==='string'?q.query:'');return tool_search({query:query,format:'dts'});});")
     } else {
-        prelude.push("const api=Object.freeze(()=>Promise.resolve([]));")
+        prelude.push("const api=Object.freeze(()=>Promise.resolve('// No discovery tool granted in this turn.'));")
     }
     "${prelude}const __sakti_out=await(async function __sakti_main(){\n${code}\n})();return __sakti_out!==undefined?__sakti_out:(__sakti_texts.length>0?__sakti_texts.join('\\n'):undefined);"
+}
+
+priv fn ps_error_hint(
+    error_kind: str,
+    message: str,
+    user_code: str,
+    allowed: Vec<str>,
+) -> Option<str> {
+    // Psychoscript reports JS exceptions as error.kind == "ExecutionFailure"
+    // with the JS error class inside error.message (e.g. "ReferenceError: ...").
+    for name in allowed.view_of() {
+        if name == "tool_search" || name == "tool_call" { continue }
+        let binding = binding_of(name.clone())
+        if message.contains("Cannot access '${binding}' before initialization") {
+            return .Some("Do not shadow '${binding}' with const/let; pick another variable name (e.g. const result = await ${name}(...)).")
+        }
+        if ps_split_dotted(name.clone()) is .Some((ns, _member)) {
+            if message.contains("Cannot access '${ns}' before initialization") {
+                return .Some("Do not shadow tool namespace '${ns}' with const/let; pick another variable name (e.g. const spec = await skill.read(...)).")
+            }
+        }
+    }
+    if message.contains("is not a function") && user_code.contains("api(") {
+        return .Some("api() returns a .d.ts documentation string, not callable functions. Call global bindings directly (e.g. await skill.read({...})).")
+    }
+    if error_kind == "ParseError" && (message.contains("`") || user_code.contains("\\`")) {
+        return .Some("Avoid nested backticks in template literals; use plain quotes or JSON.stringify.")
+    }
+    .None
 }
 
 priv fn execute_script_cell(
@@ -439,9 +468,19 @@ priv fn execute_script_cell(
             } else {
                 .None
             }
+            let hint_opt = ps_error_hint(
+                error.kind.clone(),
+                error.message.clone(),
+                script.code.clone(),
+                allowed.clone(),
+            )
+            let result_json = match hint_opt {
+                .Some(h) => "{\"code\":${quoted_code},\"message\":${quoted_message},\"hint\":${std.json.encode(h)}}",
+                .None => "{\"code\":${quoted_code},\"message\":${quoted_message}}",
+            }
             Outcome {
                 ok: false,
-                result_json: "{\"code\":${quoted_code},\"message\":${quoted_message}}",
+                result_json: result_json,
                 console_output: console_output,
                 error_line: user_line,
             }

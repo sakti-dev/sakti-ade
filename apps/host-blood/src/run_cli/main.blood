@@ -269,16 +269,23 @@ pub fn live_read_tool_reply(
                 _ => ".",
             }
             let use_fixed = parsed.literal == .Some(true)
+            let regex_fallback = false
             let (code, raw_out) = run_live_rg(root_dir.clone(), target_rel.clone(), q.clone(), use_fixed)
             if !use_fixed && code == 2i32 {
                 let (_fc, fallback_out) = run_live_rg(root_dir, target_rel, q, true)
                 raw_out = fallback_out
+                regex_fallback = true
             }
             let truncated = raw_out.len() > 16_384u64
             let out_text = truncate_utf8_bytes(raw_out, 16_384u64)
+            let extra = if regex_fallback {
+                ",\"regex_fallback\":true,\"note\":\"Invalid regex; fell back to literal substring search (in JS strings, escape backslashes as \\\\\\\\).\""
+            } else {
+                ""
+            }
             return .Some(host_blood.toolkits.codemode.ToolReply {
                 ok: true,
-                result_json: "{\"output\":${std.json.encode(out_text)},\"truncated\":${if truncated { "true" } else { "false" }}}",
+                result_json: "{\"output\":${std.json.encode(out_text)},\"truncated\":${if truncated { "true" } else { "false" }}${extra}}",
             })
         },
         "ls" | "find" => {
@@ -976,7 +983,7 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
         let grant = host_blood.contracts.TurnGrant {
             scope: scope,
             tools: req.allowed_tools.clone(),
-            timeout_ms: req.timeout_ms,
+            timeout_ms: if req.timeout_ms == 0u64 { 60_000u64 } else { req.timeout_ms },
             shell_allowed: false,
         }
         builder = builder.grant(grant).binding("eval-${req.request_id}")
@@ -1025,7 +1032,15 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
             StaticMockDispatcher(req.mocks.clone(), req.cwd.clone(), req.live_reads),
             NeverCancelled,
             TraceCodeModeObserver(cm_sink, cm_start_ns),
-            host_blood.toolkits.codemode.ProcessRuntime.Observed(helper),
+            host_blood.toolkits.codemode.ProcessRuntime.ObservedForRole(
+                helper,
+                match spec.role {
+                    .Plan => host_blood.toolkits.codemode.SubagentDocumentRole.Captain,
+                    .Specify => host_blood.toolkits.codemode.SubagentDocumentRole.Leader,
+                    .Onboarding => host_blood.toolkits.codemode.SubagentDocumentRole.Onboarding,
+                    _ => host_blood.toolkits.codemode.SubagentDocumentRole.Legacy,
+                },
+            ),
             host_blood.agents.Granted,
             host_blood.agents.providers.ManagedProviders(
                 env.vibe_program.clone(),
@@ -1242,7 +1257,7 @@ pub fn main() -> u8 {
                 cwd: req.cwd,
                 request_id: req.request_id,
                 prompt: req.prompt,
-                timeout_ms: req.timeout_ms,
+                timeout_ms: if req.timeout_ms == 0u64 { 60_000u64 } else { req.timeout_ms },
                 max_repairs: req.max_repairs,
                 max_ticks: req.max_ticks,
                 keep_git: req.keep_git,

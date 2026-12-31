@@ -43,13 +43,14 @@ pub layer ManagedProviders(
                 if has_tools {
                     let schema = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}"
                     try {
+                        let desc = request.tool_description.clone().unwrap_or(host_blood.agents.CODEMODE_TOOL_DESCRIPTION.clone())
                         host_blood.agents.providers.pi.pi_adapter_start_codemode(
                             mut st,
                             request,
                             .None,
                             pi_root.clone(),
                             pi_cwd.clone(),
-                            host_blood.agents.CODEMODE_TOOL_DESCRIPTION,
+                            desc,
                             schema,
                         )?
                     }

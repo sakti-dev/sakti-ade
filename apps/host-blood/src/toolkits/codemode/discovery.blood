@@ -28,10 +28,22 @@ pub struct ToolCallTarget {
     pub arguments_json: str
 }
 
+@derive(Copy, Eq)
+pub enum ToolSearchFormat {
+    Json,
+    Dts,
+}
+
+pub struct ToolSearchRequest {
+    pub query: str,
+    pub format: ToolSearchFormat,
+}
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ToolSearchArgs {
     query: Option<str> = .None,
+    format: Option<str> = .None,
 }
 
 priv fn declaration_is_valid(d: ToolDeclaration) -> bool {
@@ -136,10 +148,9 @@ pub fn discover_selector(
     out
 }
 
-/// Parse `tool_search` arguments. Missing, empty, whitespace-only, or `"*"`
-/// queries list the active grant's tools (up to 16). Non-empty queries are
-/// tokenized on ASCII whitespace and ranked (exact > name > namespace > summary).
-pub fn parse_tool_search_args(args_json: str) -> str fails { DiscoveryError } {
+/// Parse `tool_search` arguments preserving `deny_unknown_fields`.
+/// Accepts optional `format: "json" | "dts"` (default `"json"`).
+pub fn parse_tool_search_request(args_json: str) -> ToolSearchRequest fails { DiscoveryError } {
     let parsed: ToolSearchArgs = std.json.decode<ToolSearchArgs>(args_json) catch {
         std.json.Bad { .. } => fail .InvalidArguments,
     }
@@ -152,7 +163,20 @@ pub fn parse_tool_search_args(args_json: str) -> str fails { DiscoveryError } {
             fail .InvalidArguments
         }
     }
-    query.trim()
+    let fmt: ToolSearchFormat = match parsed.format {
+        .None => .Json,
+        .Some("json") => .Json,
+        .Some("dts") => .Dts,
+        .Some(_) => fail .InvalidArguments,
+    }
+    ToolSearchRequest { query: query.trim(), format: fmt }
+}
+
+/// Parse `tool_search` arguments. Missing, empty, whitespace-only, or `"*"`
+/// queries list the active grant's tools (up to 16). Non-empty queries are
+/// tokenized on ASCII whitespace and ranked (exact > name > namespace > summary).
+pub fn parse_tool_search_args(args_json: str) -> str fails { DiscoveryError } {
+    parse_tool_search_request(args_json)?.query
 }
 
 priv struct ScoredDeclaration {
@@ -327,6 +351,364 @@ pub fn parse_tool_call_args(catalog: Catalog, args_json: str) -> ToolCallTarget 
 }
 
 /// Render the discovery response with namespaces, schemas and preserved JS bindings.
+priv const DTS_NS_BUDGET: u64 = 4096u64
+
+/// Convert a JSON Schema fragment into a compact TypeScript type expression.
+/// Handles `const`, `enum`, `oneOf`, `anyOf`, nullable `type: [...]`, arrays,
+/// typed `additionalProperties` (`Record<string, T>`), and nested objects.
+priv fn dts_type_of_schema(schema_json: str, omit_project: bool, depth: u64) -> str {
+    if depth >= 5u64 { return "unknown" }
+    let trimmed = schema_json.trim()
+    if trimmed.is_empty() || trimmed == "{}" { return "Record<string, unknown>" }
+    let src = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(src)
+    let kind = cursor_kind(c) catch { _ => return "unknown" }
+    if kind != .Object { return "unknown" }
+    let schema_type: Option<str> = .None
+    let type_union: Vec<str> = []
+    let const_raw: Option<str> = .None
+    let enum_items: Vec<str> = []
+    let one_of_items: Vec<str> = []
+    let any_of_items: Vec<str> = []
+    let items_raw: Option<str> = .None
+    let props_raw: Option<str> = .None
+    let req_names: Vec<str> = []
+    let add_props_raw: Option<str> = .None
+    let it = c
+    loop {
+        let .Some(field) = next_field(mut it) else { break }
+        let key = field.key_str() catch { _ => return "unknown" }
+        match key {
+            "type" => {
+                let tk = cursor_kind(field.value) catch { _ => continue }
+                if tk == .Str {
+                    if (try cursor_str(field.value)) is .Ok(t) { schema_type = .Some(t) }
+                } else if tk == .Array {
+                    let ait = field.value
+                    loop {
+                        let .Some(elem) = host_blood.util.json_next_elem(mut ait) else { break }
+                        if (try cursor_str(elem)) is .Ok(t) {
+                            type_union.push(dts_prim_type(t))
+                        }
+                    }
+                }
+            },
+            "const" => {
+                if (try cursor_raw(field.value)) is .Ok(raw) {
+                    if (try std.text.from_utf8_slice(raw)) is .Ok(s) { const_raw = .Some(s) }
+                }
+            },
+            "enum" => {
+                if (try cursor_kind(field.value)) is .Ok(.Array) {
+                    let eit = field.value
+                    loop {
+                        let .Some(elem) = host_blood.util.json_next_elem(mut eit) else { break }
+                        if (try cursor_raw(elem)) is .Ok(raw) {
+                            if (try std.text.from_utf8_slice(raw)) is .Ok(s) { enum_items.push(s) }
+                        }
+                    }
+                }
+            },
+            "oneOf" => {
+                if (try cursor_kind(field.value)) is .Ok(.Array) {
+                    let oit = field.value
+                    loop {
+                        let .Some(elem) = host_blood.util.json_next_elem(mut oit) else { break }
+                        if (try cursor_raw(elem)) is .Ok(raw) {
+                            if (try std.text.from_utf8_slice(raw)) is .Ok(s) {
+                                one_of_items.push(dts_type_of_schema(s, omit_project, depth + 1u64))
+                            }
+                        }
+                    }
+                }
+            },
+            "anyOf" => {
+                if (try cursor_kind(field.value)) is .Ok(.Array) {
+                    let ait = field.value
+                    loop {
+                        let .Some(elem) = host_blood.util.json_next_elem(mut ait) else { break }
+                        if (try cursor_raw(elem)) is .Ok(raw) {
+                            if (try std.text.from_utf8_slice(raw)) is .Ok(s) {
+                                any_of_items.push(dts_type_of_schema(s, omit_project, depth + 1u64))
+                            }
+                        }
+                    }
+                }
+            },
+            "items" => {
+                if (try cursor_raw(field.value)) is .Ok(raw) {
+                    if (try std.text.from_utf8_slice(raw)) is .Ok(s) { items_raw = .Some(s) }
+                }
+            },
+            "properties" => {
+                if (try cursor_raw(field.value)) is .Ok(raw) {
+                    if (try std.text.from_utf8_slice(raw)) is .Ok(s) { props_raw = .Some(s) }
+                }
+            },
+            "required" => {
+                if (try cursor_kind(field.value)) is .Ok(.Array) {
+                    let rit = field.value
+                    loop {
+                        let .Some(elem) = host_blood.util.json_next_elem(mut rit) else { break }
+                        if (try cursor_str(elem)) is .Ok(r) { req_names.push(r) }
+                    }
+                }
+            },
+            "additionalProperties" => {
+                if (try cursor_raw(field.value)) is .Ok(raw) {
+                    if (try std.text.from_utf8_slice(raw)) is .Ok(s) { add_props_raw = .Some(s) }
+                }
+            },
+            _ => (),
+        }
+    }
+    if const_raw is .Some(lit) { return lit }
+    if !enum_items.is_empty() { return std.text.join(enum_items, " | ") }
+    if !one_of_items.is_empty() { return std.text.join(one_of_items, " | ") }
+    if !any_of_items.is_empty() { return std.text.join(any_of_items, " | ") }
+    if !type_union.is_empty() { return std.text.join(type_union, " | ") }
+    if props_raw is .Some(pr) {
+        let psrc = std.bytes.of_str(pr)
+        let pc = std.json.Cursor.new(psrc)
+        if (try cursor_kind(pc)) is .Ok(.Object) {
+            let parts: Vec<str> = []
+            let pit = pc
+            loop {
+                let .Some(pf) = next_field(mut pit) else { break }
+                let pk = pf.key_str() catch { _ => continue }
+                if omit_project && (pk == "project" || pk == "project_id") { continue }
+                let .Ok(raw_v) = (try cursor_raw(pf.value)) else { continue }
+                let .Ok(raw_s) = (try std.text.from_utf8_slice(raw_v)) else { continue }
+                let optional = !req_names.contains(pk.clone())
+                let qmark = if optional { "?" } else { "" }
+                let prop_ts = dts_type_of_schema(raw_s, false, depth + 1u64)
+                parts.push("${dts_prop_key(pk)}${qmark}: ${prop_ts}")
+            }
+            if !parts.is_empty() {
+                return "{ ${std.text.join(parts, "; ")} }"
+            }
+        }
+    }
+    if schema_type is .Some("array") {
+        let elem_ts = match items_raw {
+            .Some(ir) => dts_type_of_schema(ir, false, depth + 1u64),
+            .None => "unknown",
+        }
+        return if elem_ts.contains(" | ") { "(${elem_ts})[]" } else { "${elem_ts}[]" }
+    }
+    if add_props_raw is .Some(ap) {
+        let apt = ap.trim()
+        if apt == "true" { return "Record<string, unknown>" }
+        if apt != "false" && apt.starts_with("{") {
+            let vt = dts_type_of_schema(apt, false, depth + 1u64)
+            return "Record<string, ${vt}>"
+        }
+    }
+    if schema_type is .Some(st) {
+        if st == "object" { return "{}" }
+        return dts_prim_type(st)
+    }
+    "unknown"
+}
+
+priv fn dts_prim_type(t: str) -> str {
+    match t {
+        "string" => "string",
+        "integer" | "number" => "number",
+        "boolean" => "boolean",
+        "null" => "null",
+        "object" => "Record<string, unknown>",
+        "array" => "unknown[]",
+        _ => "unknown",
+    }
+}
+
+priv fn dts_prop_key(k: str) -> str {
+    if js_identifier(k.clone()).is_some() { k } else { std.json.encode(k) }
+}
+
+priv fn dts_summary_line(summary: str) -> str {
+    let trimmed = summary.trim()
+    if trimmed.is_empty() { return "" }
+    let first = match trimmed.lines().get_cloned(0u64) {
+        .Some(line) => line.trim(),
+        .None => trimmed,
+    }
+    if first.len() > 140u64 {
+        let cut = first.floor_char_boundary(137u64)
+        "${first[0u64..cut].clone()}..."
+    } else {
+        first
+    }
+}
+
+priv fn dts_signature_line(tool: ToolDeclaration, single_project: bool) -> str {
+    let omit = single_project && tool.omit_project_for_single_project
+    let in_ts = dts_type_of_schema(tool.input_schema.clone(), omit, 0u64)
+    let out_trimmed = tool.output_schema.trim()
+    let out_ts = if out_trimmed.is_empty() || out_trimmed == "{}" {
+        "unknown"
+    } else {
+        dts_type_of_schema(out_trimmed, false, 0u64)
+    }
+    let summary = dts_summary_line(tool.summary)
+    let comment = if summary.is_empty() { "" } else { " // ${summary}" }
+    "${tool.name}(input: ${in_ts}): Promise<${out_ts}>;${comment}"
+}
+
+/// Render TypeScript `.d.ts` declarations for a list of visible tools.
+/// Always emits a non-callable header when `include_header` is true.
+pub fn render_dts(
+    tools: [ToolDeclaration],
+    single_project: bool,
+    full: bool,
+    include_header: bool,
+) -> str {
+    let lines: Vec<str> = []
+    if include_header {
+        let example_call = if !tools.is_empty() {
+            let first = tools[0u64].clone()
+            if first.name == "skill.read" {
+                "await skill.read({ name: \"specify\" })"
+            } else if !first.examples.is_empty() {
+                let ex = first.examples[0u64].trim()
+                if ex.starts_with("return ") {
+                    ex[7u64..ex.len()].clone()
+                } else if ex.starts_with("await ") || ex.contains("(") {
+                    ex
+                } else {
+                    "await ${first.name}(${ex})"
+                }
+            } else {
+                "await ${first.name}({ /* ... */ })"
+            }
+        } else {
+            "await skill.read({ name: \"specify\" })"
+        }
+        lines.push("// Declarations only (string, not callable). Call global bindings directly:")
+        lines.push("//   ${example_call}")
+    }
+    for tool in tools {
+        lines.push(dts_signature_line(tool.clone(), single_project))
+        if full {
+            for g in tool.guidelines.view_of() {
+                let gt = g.trim()
+                if !gt.is_empty() {
+                    lines.push("// Guideline: ${gt}")
+                }
+            }
+            for ex in tool.examples.view_of() {
+                let et = ex.trim()
+                if !et.is_empty() {
+                    lines.push("// Example: ${et}")
+                }
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Format `api(query?)` as compact `.d.ts` text, bypassing `search()`'s 16/8 caps:
+/// - Empty / `"*"` query renders a full index of bare tools + namespaces (with counts).
+/// - Exact namespace query renders every tool in that namespace (`NS_BUDGET` fallback).
+/// - Keyword / exact tool query renders all matching tools (`NS_BUDGET` fallback).
+/// Note: `single_project` defaults to `false` until `TurnGrant`/`process.blood` carries it.
+pub fn discovery_dts(
+    catalog: Catalog,
+    declarations: [ToolDeclaration],
+    namespaces: [NamespaceDeclaration],
+    query: str,
+    single_project: bool,
+) -> str fails { DiscoveryError } {
+    let trimmed = query.trim()
+    let visible: Vec<ToolDeclaration> = discover(catalog.clone(), declarations)?
+    if visible.is_empty() {
+        return "// Declarations only (string, not callable). No tools granted in this turn."
+    }
+    if trimmed.is_empty() || trimmed == "*" {
+        let bare: Vec<ToolDeclaration> = []
+        let ns_order: Vec<str> = []
+        let ns_counts: Map<str, u64> = Map.new()
+        for t in visible.view_of() {
+            match t.r#namespace.clone() {
+                .Some(ns) => {
+                    if !ns_counts.contains(ns.clone()) {
+                        ns_order.push(ns.clone())
+                        ns_counts.insert(ns, 1u64)
+                    } else {
+                        let prev = ns_counts.lookup(ns.clone()).unwrap_or(0u64)
+                        ns_counts.insert(ns, prev + 1u64)
+                    }
+                },
+                .None => bare.push(t.clone()),
+            }
+        }
+        // Small grants fit directly as full inline signatures!
+        if visible.len() <= 8u64 {
+            let full_text = render_dts(visible.view_of(), single_project, true, true)
+            if full_text.len() <= DTS_NS_BUDGET { return full_text }
+            let compact = render_dts(visible.view_of(), single_project, false, true)
+            if compact.len() <= DTS_NS_BUDGET { return compact }
+        }
+        let lines: Vec<str> = [
+            "// Declarations only (string, not callable). Call global bindings directly.",
+            "// Use api(\"namespace\") or api(\"tool.name\") for full signatures and examples.",
+        ]
+        for b in bare.view_of() {
+            lines.push(dts_signature_line(b.clone(), single_project))
+        }
+        for ns in ns_order.view_of() {
+            let count = ns_counts.lookup(ns.clone()).unwrap_or(0u64)
+            let ns_summary = ""
+            for nd in namespaces {
+                if nd.name == ns { ns_summary = nd.summary.clone() }
+            }
+            let suffix = if ns_summary.is_empty() { "" } else { " — ${dts_summary_line(ns_summary)}" }
+            lines.push("namespace ${ns} (${count} tools)${suffix}")
+        }
+        return std.text.join(lines, "\n")
+    }
+    // Exact tool name or exact namespace selector bypasses search()'s 8-result cap.
+    let exact_matches: Vec<ToolDeclaration> = []
+    for t in visible.view_of() {
+        if t.name == trimmed {
+            exact_matches.push(t.clone())
+        }
+    }
+    if exact_matches.is_empty() {
+        for t in visible.view_of() {
+            if t.r#namespace.clone() == .Some(trimmed.clone()) {
+                exact_matches.push(t.clone())
+            }
+        }
+    }
+    let selected: Vec<ToolDeclaration> = if !exact_matches.is_empty() {
+        exact_matches
+    } else {
+        search(catalog, declarations, trimmed)?
+    }
+    if selected.is_empty() {
+        return "// No granted tools match ${std.json.encode(trimmed)}. Use api() to list available namespaces and tools."
+    }
+    let full_text = render_dts(selected.view_of(), single_project, true, true)
+    if full_text.len() <= DTS_NS_BUDGET { return full_text }
+    let compact = render_dts(selected.view_of(), single_project, false, true)
+    if compact.len() <= DTS_NS_BUDGET { return compact }
+    let idx: Vec<str> = [
+        "// Declarations only (string, not callable). Call api(\"tool.name\") for full signature and examples.",
+    ]
+    for t in selected.view_of() {
+        let s = dts_summary_line(t.summary)
+        let row = if s.is_empty() { t.name.clone() } else { "${t.name}: ${s}" }
+        if std.text.join(idx, "\n").len() + row.len() + 1u64 > DTS_NS_BUDGET {
+            idx.push("// ...")
+            break
+        }
+        idx.push(row)
+    }
+    std.text.join(idx, "\n")
+}
+
 /// Schemas are inserted as the raw JSON objects the declarations carry. Namespaces
 /// without an explicit declaration keep the Host's role-specific discovery summary
 /// and guide (`apps/host/src/toolkits/codemode/supervisor.rs`).

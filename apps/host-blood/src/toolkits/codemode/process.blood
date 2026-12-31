@@ -26,6 +26,17 @@ pub layer ProcessRuntime.Observed(program: str): Runtime needs {
     }
 }
 
+/// Role-aware observed variant so standalone runners like `sakti-run` expose
+/// the real role's `subagent.run` and namespace documentation instead of `.Legacy`.
+pub layer ProcessRuntime.ObservedForRole(program: str, role: SubagentDocumentRole): Runtime needs {
+    ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
+    host_blood.agents.runtime.CodeModeObserver,
+} {
+    fn execute(script: Script) -> Outcome fails { RuntimeError } {
+        execute_process_for_role_observed(program, script, role)?
+    }
+}
+
 pub fn execute_process(program: str, script: Script) -> Outcome needs {
     ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
 } fails { RuntimeError } {
@@ -38,7 +49,16 @@ pub fn execute_process_observed(program: str, script: Script) -> Outcome needs {
     ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
     host_blood.agents.runtime.CodeModeObserver,
 } fails { RuntimeError } {
-    let state: StatefulOutcome = execute_inner(program, script, .None, .Legacy)?
+    execute_process_for_role_observed(program, script, .Legacy)?
+}
+
+pub fn execute_process_for_role_observed(
+    program: str, script: Script, role: SubagentDocumentRole,
+) -> Outcome needs {
+    ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
+    host_blood.agents.runtime.CodeModeObserver,
+} fails { RuntimeError } {
+    let state: StatefulOutcome = execute_inner(program, script, .None, role)?
     state.outcome
 }
 
@@ -200,7 +220,7 @@ priv fn invoke_granted(catalog: Catalog, scope: host_blood.contracts.RunScope, r
 } {
     let invalid = ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" }
     if call.name == "tool_search" {
-        let query = parse_tool_search_args(call.args_json) ?? {
+        let req = parse_tool_search_request(call.args_json) ?? {
             host_blood.agents.runtime.CodeModeObserver.on_tool_call(
                 "tool_search",
                 cm_preview(call.args_json),
@@ -211,35 +231,42 @@ priv fn invoke_granted(catalog: Catalog, scope: host_blood.contracts.RunScope, r
             )
             return invalid
         }
-        let declared = documents()
-        let workspace = workspace_documents()
-        for tool in workspace.view_of() { declared.push(tool.clone()) }
-        let leader = leader_documents_for(role)
-        for tool in leader.view_of() { declared.push(tool.clone()) }
-        let verify = verify_documents()
-        for tool in verify.view_of() { declared.push(tool.clone()) }
-        if role is .Captain {
-            declared.push(ToolDeclaration {
-                name: "project.register", r#namespace: .Some("project"),
-                summary: "Register an existing checkout at its exact local root.",
-                input_schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
-            })
-            declared.push(ToolDeclaration {
-                name: "project.init", r#namespace: .Some("project"),
-                summary: "Prepare a Project initialization for human confirmation.",
-                input_schema: r#"{"type":"object","properties":{"destination":{"type":"string"},"name":{"type":"string"},"default_branch":{"type":"string"}},"required":["destination","name"],"additionalProperties":false}"#,
-            })
-            declared.push(ToolDeclaration {
-                name: "project.clone", r#namespace: .Some("project"),
-                summary: "Prepare a Project clone for human confirmation.",
-                input_schema: r#"{"type":"object","properties":{"destination":{"type":"string"},"url":{"type":"string"}},"required":["destination","url"],"additionalProperties":false}"#,
-            })
-            declared.push(ToolDeclaration {
-                name: "mission.propose", r#namespace: .Some("mission"),
-                summary: "Stage one Mission proposal for human approval after the Captain turn completes.",
-                input_schema: r#"{"type":"object","properties":{"brief":{"type":"object","properties":{"title":{"type":"string"},"objective":{"type":"string"},"constraints":{"type":"array","items":{"type":"string"}},"acceptance_criteria":{"type":"array","items":{"type":"string"}},"exploration_ids":{"type":"array","items":{"type":"string"}},"explore_worker_ids":{"type":"array","items":{"type":"string"}}},"required":["title","objective","constraints","acceptance_criteria","exploration_ids"],"additionalProperties":false},"projects":{"type":"array","items":{"type":"object","properties":{"project_id":{"type":"string"},"base_branch":{"type":"string"}},"required":["project_id","base_branch"],"additionalProperties":false}},"leader_selection":{"type":["object","null"]}},"required":["brief","projects"],"additionalProperties":false}"#,
-                omit_project_for_single_project: false,
-            })
+        let declared = declared_documents(role)
+        let ns_docs = all_namespace_declarations()
+        let query = req.query
+        if req.format is .Dts {
+            let dts = discovery_dts(
+                catalog.clone(),
+                declared.view_of(),
+                ns_docs.view_of(),
+                query.clone(),
+                false,
+            ) ?? return invalid
+            let names: Vec<str> = []
+            if query.trim().is_empty() || query.trim() == "*" {
+                for tool in catalog.tools.view_of() { names.push(tool.clone()) }
+            } else {
+                let exact: Vec<str> = []
+                for tool in catalog.tools.view_of() {
+                    if tool == query.trim() { exact.push(tool.clone()) }
+                }
+                if exact.is_empty() {
+                    for decl in declared.view_of() {
+                        if decl.r#namespace.clone() == .Some(query.trim()) && catalog.allows(decl.name.clone()) {
+                            exact.push(decl.name.clone())
+                        }
+                    }
+                }
+                if !exact.is_empty() {
+                    names = exact
+                } else {
+                    let matched = search(catalog, declared.view_of(), query.clone()) ?? []
+                    for tool in matched.view_of() { names.push(tool.name.clone()) }
+                }
+            }
+            host_blood.agents.runtime.CodeModeObserver.on_search(query, names)
+            // Encode as a JSON string literal so ToolHost's json_to_value decodes cleanly.
+            return ToolReply { ok: true, result_json: std.json.encode(dts) }
         }
         let matches = search(catalog, declared.view_of(), query) ?? return invalid
         let names: Vec<str> = []
@@ -247,7 +274,7 @@ priv fn invoke_granted(catalog: Catalog, scope: host_blood.contracts.RunScope, r
         let json = discovery_json(
             Catalog { tools: names.clone() },
             matches.view_of(),
-            [namespace_declaration(), git_namespace_declaration(), board_namespace_declaration()],
+            ns_docs.view_of(),
         ) ?? return invalid
         host_blood.agents.runtime.CodeModeObserver.on_search(query, names)
         return ToolReply { ok: true, result_json: json }

@@ -257,3 +257,66 @@ test "discovery: script management exposes the canonical schema only when grante
         _ => assert false,
     }
 }
+
+test "discovery: format dts validates arguments, renders rich TS schemas, and bypasses 16/8 caps" {
+    let r_json = parse_tool_search_request("{\"query\":\"skill\"}")?
+    assert r_json.query == "skill" && r_json.format == .Json
+    let r_dts = parse_tool_search_request("{\"query\":\"skill\",\"format\":\"dts\"}")?
+    assert r_dts.query == "skill" && r_dts.format == .Dts
+    match try parse_tool_search_request("{\"query\":\"skill\",\"format\":\"yaml\"}") {
+        .Err(DiscoveryError.InvalidArguments) => (),
+        _ => assert false,
+    }
+    match try parse_tool_search_request("{\"query\":\"skill\",\"format\":\"dts\",\"extra\":1}") {
+        .Err(DiscoveryError.InvalidArguments) => (),
+        _ => assert false,
+    }
+
+    let rich_doc = ToolDeclaration {
+        name: "demo.complex",
+        r#namespace: .Some("demo"),
+        summary: "Complex schema demo.",
+        guidelines: ["Keep calls compact."],
+        examples: ["return await demo.complex({ kind: 'a' });"],
+        input_schema: r#"{"type":"object","required":["kind","mode"],"properties":{"kind":{"const":"a"},"mode":{"oneOf":[{"const":"fast"},{"const":"safe"}]},"tag":{"type":["string","null"]},"labels":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}},"note":{"anyOf":[{"type":"string"},{"type":"integer"}]}},"additionalProperties":false}"#,
+        output_schema: r#"{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"},"count":{"type":"integer"}}}"#,
+    }
+    let rendered = render_dts([rich_doc], false, true, true)
+    assert rendered.contains("Declarations only (string, not callable)")
+    assert rendered.contains("kind: \"a\"")
+    assert rendered.contains("mode: \"fast\" | \"safe\"")
+    assert rendered.contains("tag?: string | null")
+    assert rendered.contains("labels?: Record<string, string[]>")
+    assert rendered.contains("note?: string | number")
+    assert rendered.contains("Promise<{ ok: boolean; count?: number }>")
+    assert rendered.contains("// Guideline: Keep calls compact.")
+    assert rendered.contains("// Example: return await demo.complex({ kind: 'a' });")
+
+    // Build 20 tools in one namespace — bypasses search()'s 16/8 caps for format: "dts".
+    let many_docs: Vec<ToolDeclaration> = []
+    let many_names: Vec<str> = []
+    for i in 0..20 {
+        let name = "bulk.t${i}"
+        many_names.push(name.clone())
+        many_docs.push(d_decl(name, .Some("bulk"), "Tool ${i}"))
+    }
+    let cat = catalog_of(many_names)?
+    let ns_docs = [NamespaceDeclaration { name: "bulk", summary: "Bulk namespace" }]
+    let index = discovery_dts(cat.clone(), many_docs.view_of(), ns_docs, "", false)?
+    assert index.contains("namespace bulk (20 tools)")
+    let ns_view = discovery_dts(cat, many_docs.view_of(), ns_docs, "bulk", false)?
+    assert ns_view.contains("bulk.t0(") && ns_view.contains("bulk.t19(")
+
+    // Verify projects schema in specify.propose now types items as string[].
+    let leader = leader_documents()
+    let found_propose = false
+    for d in leader.view_of() {
+        if d.name == "specify.propose" {
+            let prop_dts = render_dts([d.clone()], false, false, false)
+            assert prop_dts.contains("projects?: string[]")
+            assert d.summary.contains("do not scan the repo for shell scripts")
+            found_propose = true
+        }
+    }
+    assert found_propose
+}

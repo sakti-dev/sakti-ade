@@ -182,6 +182,8 @@ for line in sys.stdin:
     m = json.loads(line)
     if m.get("method") == "initialize":
         print(json.dumps({"id": m["id"], "result": {"platformOs": "linux", "platformFamily": "unix"}}), flush=True)
+    elif m.get("method") == "account/read":
+        print(json.dumps({"id": m["id"], "result": {"account": {"type": "chatgpt"}}}), flush=True)
     elif m.get("method") == "thread/start":
         print(json.dumps({"id": m["id"], "result": {"thread": {"id": "thr-r1"}}}), flush=True)
     elif m.get("method") == "turn/start":
@@ -279,6 +281,172 @@ for line in sys.stdin:
                 assert text == "pi:routed"
                 host_blood.agents.Adapter.close(run_id)?
             }
+        }
+    }
+}
+
+test "pi prepare_private_launch uses short /tmp dir when root is empty and cleans up" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.test.TempDir.with_prefix("sakti-pi-empty-root")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cwd = std.path.join(tmp.path(), "cwd")
+        std.sys.Fs.make_dir_all(cwd.clone())?
+        let guard_opt = pi_prepare_private_launch("", cwd, .None, .NativeRpc, .None, false, .None)?
+        let .Some(guard) = guard_opt else { assert false; return }
+        assert std.path.is_abs(guard.dir.clone())
+        assert guard.dir.starts_with("/tmp/sakti-pi-")
+        assert std.sys.Fs.exists(guard.dir.clone())?
+        let dir = guard.dir.clone()
+        pi_cleanup_guard(guard)
+        assert !(std.sys.Fs.exists(dir)?)
+    }
+}
+
+priv layer StubNeverCancelled: host_blood.toolkits.codemode.Cancellation {
+    fn requested(_scope: host_blood.contracts.RunScope) -> bool { false }
+}
+
+priv layer StubRuntime: host_blood.toolkits.codemode.Runtime {
+    fn execute(_script: host_blood.toolkits.codemode.Script) -> host_blood.toolkits.codemode.Outcome {
+        host_blood.toolkits.codemode.Outcome { ok: true, result_json: "{\"ok\":true}" }
+    }
+}
+
+test "pi codemode assigns unique ledger call_ids when lifecycle.mjs reuses jsonrpc id 2" {
+    provide { std.sys.Host, std.os.Libc } {
+        let host_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", host_path)
+            defer std.sys.Env.Test.unset("PATH")
+            let tmp = std.test.TempDir.with_prefix("sakti-pi-multi-call")?
+            defer std.test.TempDir.close_quiet(move tmp)
+            let cwd = std.path.join(tmp.path(), "cwd")
+            let peer = std.path.join(tmp.path(), "fake-pi-cm")
+            let agent_dir = std.path.join(tmp.path(), "profile")
+            std.sys.Fs.make_dir_all(cwd.clone())?
+            std.sys.Fs.make_dir_all(agent_dir.clone())?
+            std.sys.write_text(
+                std.path.join(agent_dir.clone(), "models.json"),
+                r#"{"providers":{"kei":{"api":"openai-completions","baseUrl":"https://example.test/v1","apiKey":"k","models":[{"id":"glm-5.3-flash","name":"GLM Flash"}]}}}"#,
+            )?
+            std.sys.Env.Test.set("PI_CODING_AGENT_DIR", agent_dir)
+            defer std.sys.Env.Test.unset("PI_CODING_AGENT_DIR")
+            pa_test_write_exec(peer.clone(), r#"#!/usr/bin/env python3
+import json, os, socket, sys
+
+sock_path = os.environ["SAKTI_LIFECYCLE_SOCKET"]
+def rpc(method, params):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    def send(obj):
+        s.sendall((json.dumps({"jsonrpc": "2.0", **obj}) + "\n").encode())
+    buf = b""
+    def recv():
+        nonlocal buf
+        while b"\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        line, _, buf = buf.partition(b"\n")
+        return json.loads(line.decode())
+    send({"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})
+    recv()
+    send({"method": "notifications/initialized"})
+    send({"id": 2, "method": method, "params": params})
+    res = recv()
+    s.close()
+    return res
+
+rpc("tools/list", {})
+rpc("_sakti/ready", {"names": ["sakti_codemode"]})
+
+for line in sys.stdin:
+    m = json.loads(line)
+    t = m.get("type")
+    rid = m.get("id")
+    if t == "get_available_models":
+        print(json.dumps({"id": rid, "type": "response", "command": t, "success": True, "data": {"models": [{"provider": "kei", "id": "glm-5.3-flash", "name": "GLM"}]}}), flush=True)
+    elif t == "set_auto_retry":
+        print(json.dumps({"id": rid, "type": "response", "command": t, "success": True, "data": {"enabled": True}}), flush=True)
+    elif t in ("set_auto_compaction", "set_model"):
+        print(json.dumps({"id": rid, "type": "response", "command": t, "success": True, "data": {}}), flush=True)
+    elif t == "get_state":
+        print(json.dumps({"id": rid, "type": "response", "command": t, "success": True, "data": {"sessionId": "sess-mc", "isStreaming": False, "isCompacting": False, "pendingMessageCount": 0, "model": {"provider": "kei", "id": "glm-5.3-flash"}}}), flush=True)
+    elif t == "prompt":
+        print(json.dumps({"id": rid, "type": "response", "command": t, "success": True, "data": {"disposition": "started"}}), flush=True)
+        r1 = rpc("tools/call", {"name": "sakti_codemode", "arguments": {"code": "return 1;"}})
+        r2 = rpc("tools/call", {"name": "sakti_codemode", "arguments": {"code": "return 2;"}})
+        ok = (not r1.get("error")) and (not r2.get("error")) and r1.get("id") == 2 and r2.get("id") == 2
+        print(json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "ok" if ok else "err"}}), flush=True)
+        print(json.dumps({"type": "agent_end"}), flush=True)
+"#)?
+            let state = std.sync.Mutex.new(pi_adapter_new())
+            defer pi_adapter_release(move state)
+            let req = host_blood.agents.RunRequest {
+                request_id: "req-mc",
+                effective_selection: host_blood.contracts.Selection {
+                    configuration: host_blood.contracts.Configuration { agent_id: "pi", model: .Some("kei/glm-5.3-flash") },
+                },
+                text: "run two calls",
+                history: [],
+                tool_binding: .Some("bind-mc"),
+            }
+            let outcome: Result<(u64, str), host_blood.agents.AdapterError> = state.with { mut st =>
+                try {
+                    let run_id = pi_adapter_start_codemode(
+                        mut st, req, .Some(peer), "", cwd, "test desc", "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}",
+                    )?
+                    let ledger = host_blood.agents.empty_ledger()
+                    let grant = host_blood.contracts.TurnGrant {
+                        scope: host_blood.contracts.RunScope {
+                            mission_id: "m-mc",
+                            attempt_id: "a-mc",
+                        },
+                        tools: ["skill.read"],
+                        timeout_ms: 5000u64,
+                        session_id: .Some("sess-mc"),
+                    }
+                    let transport = host_blood.agents.TurnTransport {
+                        session_id: "sess-mc",
+                        binding: "bind-mc",
+                        version: host_blood.agents.TRANSPORT_VERSION,
+                        list_method: host_blood.agents.LIST_METHOD,
+                        call_method: host_blood.agents.CALL_METHOD,
+                    }
+                    let calls_seen = 0u64
+                    let final_text = ""
+                    provide {
+                        StubRuntime,
+                        StubNeverCancelled,
+                        host_blood.agents.Granted,
+                    } {
+                        for _ in 0..80 {
+                            let u = pi_adapter_next(mut st, run_id.clone(), 200u64)?
+                            match u {
+                                .ToolRequest(tr) => {
+                                    let (next_l, reply) = host_blood.agents.answer_tool_request(
+                                        transport.clone(), grant.clone(), move ledger, tr, std.sys.Clock.now() / 1_000_000u64,
+                                    )
+                                    ledger = next_l
+                                    assert !(reply is .ProtocolError { .. })
+                                    calls_seen += 1u64
+                                    pi_adapter_reply_tool(mut st, run_id.clone(), reply)?
+                                },
+                                .TextDelta(d) => final_text.push(d),
+                                .Completed => break,
+                                .Pending => (),
+                                _ => assert false,
+                            }
+                        }
+                    }
+                    pi_adapter_close(mut st, run_id)
+                    (calls_seen, final_text)
+                }
+            }
+            let (calls_seen, final_text) = outcome?
+            assert calls_seen == 2u64
+            assert final_text == "ok"
         }
     }
 }

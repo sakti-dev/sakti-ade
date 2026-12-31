@@ -203,6 +203,34 @@ pub fn AgentBuilder.build(move b: AgentBuilder) -> AgentSpec fails { BuildError 
         .Some(b.binding.clone())
     }
 
+    let tool_description: Option<str> = match b.grant.clone() {
+        .Some(g) => {
+            let doc_role: host_blood.toolkits.codemode.SubagentDocumentRole = match b.role {
+                .Plan => .Captain,
+                .Specify => .Leader,
+                .Onboarding => .Onboarding,
+                _ => .Legacy,
+            }
+            let playbook: str = match b.role {
+                .Plan => "Explore cleanly and prepare a concise Mission proposal for approval.",
+                .Specify => "Prepare the specification proposal; changes to scope require approval.",
+                .Worker => "Implement only the scoped slice and run its verification checks.",
+                .Verify => "Inspect pinned commits and diffs; submit a grounded verdict.",
+                .Explore => "Read-only exploration: return exact paths, symbols, and evidence.",
+                .Onboarding => "Inspect the repository and confirm readiness without modifying source files.",
+                .Assessment => "Assess the requested evidence and return the structured result.",
+                .Judge => "Evaluate strictly against the rubric without calling write tools.",
+            }
+            .Some(host_blood.agents.codemode_turn_guide(doc_role, playbook, g.tools))
+        },
+        .None => .None,
+    }
+
+    let turn_timeout_ms: Option<u64> = match b.policy.timeout {
+        .TotalMs(ms) => .Some(ms),
+        .IdleMs(ms) => .Some(ms),
+    }
+
     AgentSpec {
         role: b.role,
         request: host_blood.agents.RunRequest {
@@ -218,6 +246,8 @@ pub fn AgentBuilder.build(move b: AgentBuilder) -> AgentSpec fails { BuildError 
             text: b.prompt,
             history: b.history,
             tool_binding: tool_binding,
+            tool_description: tool_description,
+            turn_timeout_ms: turn_timeout_ms,
         },
         grant: b.grant,
         binding: b.binding,

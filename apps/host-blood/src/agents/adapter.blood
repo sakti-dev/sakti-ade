@@ -6,6 +6,8 @@ pub struct RunRequest {
     pub text: str,
     pub history: Vec<host_blood.contracts.Exchange>,
     pub tool_binding: Option<str> = .None,
+    pub tool_description: Option<str> = .None,
+    pub turn_timeout_ms: Option<u64> = .None,
 }
 
 @derive(Copy, Eq)

@@ -101,7 +101,7 @@ test "live_read_tool_reply reads real files, slices lines, supports regex/hidden
         let fallback_search = host_blood.run_cli.live_read_tool_reply(
             dir.path(), "workspace.search_text", "{\"query\":\"isRef(res\",\"path\":\"sample.ts\"}",
         )
-        assert fallback_search is .Some(r) && r.ok && r.result_json.contains("isRef(res)")
+        assert fallback_search is .Some(r) && r.ok && r.result_json.contains("isRef(res)") && r.result_json.contains("\"regex_fallback\":true") && r.result_json.contains("\"note\":")
 
         let hidden_search = host_blood.run_cli.live_read_tool_reply(
             dir.path(), "workspace.search_text", "{\"query\":\"test-unit\",\"path\":\".github\"}",

@@ -66,14 +66,14 @@ priv fn base_documents() -> Vec<ToolDeclaration> {
 
             Save deliverables as a complete list of {id, title, project_id, requires, reference_ids}. Use stable short IDs. requires lists IDs of results this deliverable needs. reference_ids identifies the relevant saved or simultaneously staged documents. If the scope or references change, carry forward the deliverables that still apply and update their prerequisites and references. Omit deliverables to retain the current list.
 
-            For a single-Project Max Parallel request, pick a focused shell script that proves the Contract Freeze deliverable. Use {"script":"scripts/check.sh"} when the script already exists at the pinned Build base and covers the contract. Otherwise, write a script in the Mission's Specify worktree and use {"script":"scripts/check.sh","source":"mission_worktree"}. The Host captures the exact file for review and runs the approved bytes against the candidate in its isolated runner. No default-branch commit is needed. Use the existing Project checks as a guide. The check takes no arguments, runs offline, and has 60 seconds to finish.
+            For a single-Project Max Parallel request, pick a focused shell script that proves the Contract Freeze deliverable. Use {"script":"scripts/check.sh"} when the script already exists at the pinned Build base and covers the contract. Otherwise, write a script in the Mission's Specify worktree and use {"script":"scripts/check.sh","source":"mission_worktree"}. The Host captures the exact file for review and runs the approved bytes against the candidate in its isolated runner. No default-branch commit is needed. Use the existing Project checks as a guide. The check takes no arguments, runs offline, and has 60 seconds to finish. `verification_check` is optional — omit it and state the exact package test command (e.g. `pnpm test ...`) in markdown prose when no standalone `.sh` script is already known; do not scan the repo for shell scripts.
 
             Supply the complete Markdown and retained Project sections and explain what the check proves. Use a literal repository-relative path up to 256 characters. Each component starts with an ASCII letter, digit, hyphen, or underscore and can contain dots after that. If the staged file changes before Build approval, send the check explicitly again to capture a new revision. Wait for the Host's saved revision before calling specify.submit.
 
             """,
             guidelines: [],
             examples: [],
-            input_schema: "{\"type\":\"object\",\"properties\":{\"markdown\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\"},\"deliverables\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"title\",\"project_id\",\"requires\",\"reference_ids\"],\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"requires\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"reference_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}},\"verification_check\":{\"type\":\"object\",\"required\":[\"script\"],\"additionalProperties\":false,\"properties\":{\"script\":{\"type\":\"string\",\"maxLength\":256},\"source\":{\"enum\":[\"mission_worktree\"]}}},\"references\":{\"type\":\"array\"}},\"required\":[]}",
+            input_schema: "{\"type\":\"object\",\"properties\":{\"markdown\":{\"type\":\"string\"},\"projects\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"deliverables\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"id\",\"title\",\"project_id\",\"requires\",\"reference_ids\"],\"properties\":{\"id\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_id\":{\"type\":\"string\"},\"requires\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"reference_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}},\"verification_check\":{\"type\":\"object\",\"required\":[\"script\"],\"additionalProperties\":false,\"properties\":{\"script\":{\"type\":\"string\",\"maxLength\":256},\"source\":{\"enum\":[\"mission_worktree\"]}}},\"references\":{\"type\":\"array\"}},\"required\":[]}",
             output_schema: "{}",
             mcp_annotations: .None,
             is_mcp: false,
@@ -214,6 +214,66 @@ priv fn leader_documents_with(subagent: ToolDeclaration) -> Vec<ToolDeclaration>
     out.push(subagent.clone())
     for doc in board_documents().view_of() { out.push(doc.clone()) }
     out
+}
+
+pub fn all_namespace_declarations() -> Vec<NamespaceDeclaration> {
+    [
+        namespace_declaration(),
+        git_namespace_declaration(),
+        board_namespace_declaration(),
+        NamespaceDeclaration { name: "workspace", summary: "Workspace file read, search, edit, and write tools." },
+        NamespaceDeclaration { name: "skill", summary: "Read repository and user skills via skill.read({ name })." },
+        NamespaceDeclaration { name: "specify", summary: "Stage and submit Mission specifications (specify.propose, specify.submit)." },
+        NamespaceDeclaration { name: "subagent", summary: "Delegate bounded read-only exploration or general subtasks." },
+        NamespaceDeclaration { name: "orchestration", summary: "Inspect approved Builds and launch authorized Worker handoffs." },
+        NamespaceDeclaration { name: "worker", summary: "Inspect or message Build Workers and report slice status." },
+        NamespaceDeclaration { name: "work_slice", summary: "Manage active Build work slices and rework proposals." },
+        NamespaceDeclaration { name: "verify", summary: "Inspect pinned diffs/commits and submit Verify verdicts." },
+        NamespaceDeclaration { name: "provider", summary: "List configured agent providers and model IDs." },
+        NamespaceDeclaration { name: "onboarding", summary: "Check or finalize Project onboarding." },
+        NamespaceDeclaration { name: "mission", summary: "List, inspect, or propose Missions." },
+        NamespaceDeclaration { name: "project", summary: "List, inspect, register, initialize, or clone Projects." },
+        NamespaceDeclaration { name: "script", summary: "Manage configured scripts in the authorized project." },
+    ]
+}
+
+pub fn captain_extra_documents() -> Vec<ToolDeclaration> {
+    [
+        ToolDeclaration {
+            name: "project.register", r#namespace: .Some("project"),
+            summary: "Register an existing checkout at its exact local root.",
+            input_schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
+        },
+        ToolDeclaration {
+            name: "project.init", r#namespace: .Some("project"),
+            summary: "Prepare a Project initialization for human confirmation.",
+            input_schema: r#"{"type":"object","properties":{"destination":{"type":"string"},"name":{"type":"string"},"default_branch":{"type":"string"}},"required":["destination","name"],"additionalProperties":false}"#,
+        },
+        ToolDeclaration {
+            name: "project.clone", r#namespace: .Some("project"),
+            summary: "Prepare a Project clone for human confirmation.",
+            input_schema: r#"{"type":"object","properties":{"destination":{"type":"string"},"url":{"type":"string"}},"required":["destination","url"],"additionalProperties":false}"#,
+        },
+        ToolDeclaration {
+            name: "mission.propose", r#namespace: .Some("mission"),
+            summary: "Stage one Mission proposal for human approval after the Captain turn completes.",
+            input_schema: r#"{"type":"object","properties":{"brief":{"type":"object","properties":{"title":{"type":"string"},"objective":{"type":"string"},"constraints":{"type":"array","items":{"type":"string"}},"acceptance_criteria":{"type":"array","items":{"type":"string"}},"exploration_ids":{"type":"array","items":{"type":"string"}},"explore_worker_ids":{"type":"array","items":{"type":"string"}}},"required":["title","objective","constraints","acceptance_criteria","exploration_ids"],"additionalProperties":false},"projects":{"type":"array","items":{"type":"object","properties":{"project_id":{"type":"string"},"base_branch":{"type":"string"}},"required":["project_id","base_branch"],"additionalProperties":false}},"leader_selection":{"type":["object","null"]}},"required":["brief","projects"],"additionalProperties":false}"#,
+            omit_project_for_single_project: false,
+        },
+    ]
+}
+
+/// Shared declaration table used by both `tool_search` (`api()`) and the
+/// embedded `turn_guide` rendered in `AgentBuilder.build()`.
+pub fn declared_documents(role: SubagentDocumentRole) -> Vec<ToolDeclaration> {
+    let declared = documents()
+    for tool in workspace_documents().view_of() { declared.push(tool.clone()) }
+    for tool in leader_documents_for(role).view_of() { declared.push(tool.clone()) }
+    for tool in verify_documents().view_of() { declared.push(tool.clone()) }
+    if role is .Captain {
+        for tool in captain_extra_documents().view_of() { declared.push(tool.clone()) }
+    }
+    declared
 }
 
 pub fn leader_documents() -> Vec<ToolDeclaration> {

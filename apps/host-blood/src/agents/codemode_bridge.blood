@@ -30,7 +30,7 @@ pub const CODEMODE_NAME: str = "sakti_codemode"
 
 /// Shared tool description across Vibe, Pi, and Codex so frontier and small
 /// open-weight models immediately know the forgiving Psychoscript calling contract.
-pub const CODEMODE_TOOL_DESCRIPTION: str = "Run async JavaScript against this turn's granted tools. Discover tools: await api() or await api(\"workspace\") (or inspect ALL_TOOLS). Call directly: await skill.read({ name: \"specify\" }), await workspace.read_text({ path: \"src/index.ts\", offset: 1, limit: 120 }), or underscore aliases (skill_read(...)). Do not shadow namespace globals (use const spec = await skill.read(...), not const skill = ...). Return a JSON value (or call text(v)). Top-level await, .then(), .catch(), Promise.all, and load/store are supported. Prefer plain quotes (or escaped backticks) for markdown strings containing backticks."
+pub const CODEMODE_TOOL_DESCRIPTION: str = "Run async JavaScript against this turn's granted tools. api(query?) returns a read-only .d.ts documentation string (NOT callable — never call (await api(...)).fn()). ALL_TOOLS is a readonly string[] of granted tool names (strings only, no .name property). Call global bindings directly: await skill.read({ name: \"specify\" }), await workspace.read_text({ path: \"src/index.ts\", offset: 1, limit: 120 }), or underscore aliases (skill_read(...)). Do not shadow namespace globals (use const spec = await skill.read(...), not const skill = ...). Return a JSON value or call text(v) (single argument; e.g. return text(v) or items.forEach(text)). Top-level await, .then(), .catch(), Promise.all, and load/store are supported. In JS strings, escape regex backslashes as \\\\ (or use literal: true) and prefer plain quotes for markdown containing backticks."
 pub const LEGACY_METHOD: str = "_sakti/codemode"
 pub const LIST_METHOD: str = "_sakti/tools/list"
 pub const CALL_METHOD: str = "_sakti/tools/call"
@@ -390,15 +390,83 @@ pub fn error_frame(call_id: Option<str>, code: i64, message: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}}}"
 }
 
+/// One-line role playbook matching Rust `crates/runtime-contract/prompts/tools/codemode/playbooks/*.md`.
+pub fn codemode_role_playbook(role: host_blood.toolkits.codemode.SubagentDocumentRole) -> str {
+    match role {
+        .Captain => "Explore cleanly and prepare a concise Mission proposal for approval.",
+        .Leader => "Prepare the specification or launch approved Build handoffs; scope changes require approval.",
+        .Onboarding => "Inspect the repository and confirm readiness without modifying source files.",
+        .Legacy => "Use only the tools granted for this turn and report grounded evidence.",
+    }
+}
+
+/// Build the full live `sakti_codemode` tool description + embedded `turn_guide`
+/// with role playbook, runnable examples built strictly from granted tools,
+/// inline hot `.d.ts` declarations, and the full granted tool/namespace lists.
+pub fn codemode_turn_guide(
+    role: host_blood.toolkits.codemode.SubagentDocumentRole,
+    playbook: str,
+    tools: Vec<str>,
+) -> str {
+    if tools.is_empty() {
+        return "Run async JavaScript. This turn grants no Code Mode bindings."
+    }
+    let catalog = host_blood.toolkits.codemode.Catalog { tools: tools.clone() }
+    let declared = host_blood.toolkits.codemode.declared_documents(role)
+    let visible = host_blood.toolkits.codemode.discover(catalog, declared.view_of()) catch { _ => [] }
+    let hot: Vec<host_blood.toolkits.codemode.ToolDeclaration> = []
+    let ns_list: Vec<str> = []
+    let all_names: Vec<str> = []
+    for t in visible.view_of() {
+        all_names.push(t.name.clone())
+        if t.r#namespace.clone() is .Some(ns) {
+            if !ns_list.contains(ns.clone()) { ns_list.push(ns) }
+        }
+        if t.inline_eligible && hot.len() < 8u64 {
+            hot.push(t.clone())
+        }
+    }
+    let single_ex = if all_names.contains("skill.read") {
+        "return text(await skill.read({ name: \"specify\" }));"
+    } else if all_names.contains("workspace.read_text") {
+        "return text(await workspace.read_text({ path: \"README.md\", offset: 1, limit: 80 }));"
+    } else {
+        "return text(await api());"
+    }
+    let multi_ex = if all_names.contains("workspace.search_text") && all_names.contains("workspace.read_text") {
+        "const [hits, pkg] = await Promise.all([workspace.search_text({ query: \"test\" }), workspace.read_text({ path: \"package.json\", offset: 1, limit: 80 })]); return { hits: hits.output, pkg: pkg.text };"
+    } else {
+        "return { tools: ALL_TOOLS, docs: await api() };"
+    }
+    let parts: Vec<str> = [
+        CODEMODE_TOOL_DESCRIPTION.clone(),
+        "Playbook: ${playbook}",
+        "One result: ${single_ex}",
+        "Multiple results: ${multi_ex}",
+    ]
+    if !hot.is_empty() {
+        let dts = host_blood.toolkits.codemode.render_dts(hot.view_of(), false, false, false)
+        let header = "Inline declarations (call directly; await api(\"namespace\") for full docs & examples):"
+        parts.push("${header}\n${dts}")
+    }
+    let joined_tools = std.text.join(all_names, ", ")
+    parts.push("Available tools: ${joined_tools}.")
+    if !ns_list.is_empty() {
+        let joined_ns = std.text.join(ns_list, ", ")
+        parts.push("Available namespaces: ${joined_ns}.")
+    }
+    std.text.join(parts, "\n")
+}
+
 /// The discovery answer: exactly one outer tool, described from the live
-/// grant. The catalog itself is never listed here, because only `api()` inside
-/// the script may read it, and every name it shows came from the grant.
+/// grant. Keeps all granted tool names listed explicitly for clarity and
+/// compatibility with `codemode_bridge_tests.blood`.
 pub fn discovery_frame(call_id: str, tools: Vec<str>) -> str {
     let listed: str = std.text.join(tools, ", ")
     let description: str = if tools.is_empty() {
         "Run JavaScript. This turn grants no Code Mode bindings."
     } else {
-        "Run JavaScript. This turn grants: ${listed}. Call api(\"group\") or api(\"name\") for signatures."
+        "Run JavaScript. This turn grants: ${listed}. api(\"group\") or api(\"name\") returns a .d.ts string (not callable); ALL_TOOLS is readonly string[]. Call bindings directly."
     }
     "{\"jsonrpc\":\"2.0\",\"id\":${call_id},\"result\":{\"tools\":[{\"name\":${std.json.encode(CODEMODE_NAME)},\"description\":${std.json.encode(description)},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}}]}}"
 }
@@ -555,9 +623,17 @@ priv fn tool_protocol_error(request_id: str, error: BridgeError, move raw_frame:
     }
 }
 
-priv fn list_tools_reply(request_id: str, granted: host_blood.contracts.TurnGrant) -> ProviderToolReply needs { host_blood.toolkits.codemode.ProviderCodeMode } {
-    let _catalog: host_blood.toolkits.codemode.Catalog = host_blood.toolkits.codemode.ProviderCodeMode.catalog(granted)
-    let payload = "{\"tools\":[{\"name\":${std.json.encode(CODEMODE_NAME)},\"description\":${std.json.encode(CODEMODE_TOOL_DESCRIPTION)},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}}]}"
+priv fn list_tools_reply(
+    request_id: str,
+    granted: host_blood.contracts.TurnGrant,
+    description_override: Option<str>,
+) -> ProviderToolReply needs { host_blood.toolkits.codemode.ProviderCodeMode } {
+    let catalog: host_blood.toolkits.codemode.Catalog = host_blood.toolkits.codemode.ProviderCodeMode.catalog(granted)
+    let desc = match description_override {
+        .Some(custom) if !custom.is_empty() => custom,
+        _ => codemode_turn_guide(.Legacy, codemode_role_playbook(.Legacy), catalog.tools),
+    }
+    let payload = "{\"tools\":[{\"name\":${std.json.encode(CODEMODE_NAME)},\"description\":${std.json.encode(desc)},\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"code\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}}]}"
     ProviderToolReply.Ok {
         request_id: request_id.clone(),
         result_json: payload,
@@ -657,6 +733,17 @@ pub fn answer_tool_request(
     req: ProviderToolRequest,
     now_ms: u64,
 ) -> (Ledger, ProviderToolReply) needs { host_blood.toolkits.codemode.ProviderCodeMode } {
+    answer_tool_request_with_description(t, grant, move ledger, req, now_ms, .None)
+}
+
+pub fn answer_tool_request_with_description(
+    t: TurnTransport,
+    grant: host_blood.contracts.TurnGrant,
+    move ledger: Ledger,
+    req: ProviderToolRequest,
+    now_ms: u64,
+    tool_description: Option<str>,
+) -> (Ledger, ProviderToolReply) needs { host_blood.toolkits.codemode.ProviderCodeMode } {
     ledger.expire(now_ms)
     let remaining_ms: u64 = ledger.remaining_ms(grant.timeout_ms, now_ms)
     let granted = scoped_grant(t, grant, remaining_ms)
@@ -672,7 +759,7 @@ pub fn answer_tool_request(
     }
     match req.kind {
         .ListTools => {
-            (ledger, list_tools_reply(req.request_id.clone(), granted))
+            (ledger, list_tools_reply(req.request_id.clone(), granted, tool_description))
         },
         .CallCodeMode { call_id, args_json } => {
             let wrapped = codemode_call_frame(t, call_id, args_json)

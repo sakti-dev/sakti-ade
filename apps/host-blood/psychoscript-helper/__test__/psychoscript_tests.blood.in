@@ -331,7 +331,9 @@ text(JSON.stringify({
   viaNs,
   viaAlias,
   listedQuery: listed.query,
+  listedFormat: listed.format,
   searchedQuery: searched.query,
+  searchedFormat: searched.format,
   objQuery: objQuery.query,
   allNames: all.map(x => x.name),
   tools: ALL_TOOLS,
@@ -343,7 +345,63 @@ text(JSON.stringify({
         Runtime.execute(script)?
     }
     assert outcome.ok
-    assert outcome.result_json == "\"{\\\"viaNs\\\":\\\"specify\\\",\\\"viaAlias\\\":\\\"a `b` c\\\",\\\"listedQuery\\\":\\\"\\\",\\\"searchedQuery\\\":\\\"skill\\\",\\\"objQuery\\\":\\\"ready\\\",\\\"allNames\\\":[\\\"a\\\",\\\"b\\\"],\\\"tools\\\":[\\\"skill.read\\\",\\\"onboarding.ready\\\"]}\""
+    assert outcome.result_json == "\"{\\\"viaNs\\\":\\\"specify\\\",\\\"viaAlias\\\":\\\"a `b` c\\\",\\\"listedQuery\\\":\\\"\\\",\\\"listedFormat\\\":\\\"dts\\\",\\\"searchedQuery\\\":\\\"skill\\\",\\\"searchedFormat\\\":\\\"dts\\\",\\\"objQuery\\\":\\\"ready\\\",\\\"allNames\\\":[\\\"a\\\",\\\"b\\\"],\\\"tools\\\":[\\\"skill.read\\\",\\\"onboarding.ready\\\"]}\""
+}
+
+priv layer DtsMockTool: ToolDispatcher {
+    fn invoke(_scope: host_blood.contracts.RunScope, call: ToolCall) -> ToolReply {
+        if call.name == "tool_search" {
+            return ToolReply {
+                ok: true,
+                result_json: std.json.encode("// Declarations only (string, not callable).\nskill.read(input: { name: string }): Promise<unknown>;"),
+            }
+        }
+        ToolReply { ok: true, result_json: "{\"ok\":true}" }
+    }
+}
+
+test "psychoscript prelude: api() returns string and emits actionable error hints" {
+    let tools: Vec<str> = ["skill.read", "tool_search", "tool_call"]
+    let ok_script = ps_script("const d = await api('skill'); return { t: typeof d, hasSig: d.includes('skill.read(') };", tools.clone())
+    let ok_out = provide { Psychoscript(ok_script.tools.clone(), limits_default()), DtsMockTool, NoCancellation, std.sys.Clock.Live } {
+        Runtime.execute(ok_script)?
+    }
+    assert ok_out.ok && ok_out.result_json == "{\"t\":\"string\",\"hasSig\":true}"
+
+    // Without tool_search, api() returns a string comment (not []).
+    let no_search = ps_script("const d = await api(); return typeof d;", one_tool("skill.read"))
+    let no_search_out = provide { Psychoscript(no_search.tools.clone(), limits_default()), DtsMockTool, NoCancellation, std.sys.Clock.Live } {
+        Runtime.execute(no_search)?
+    }
+    assert no_search_out.ok && no_search_out.result_json == "\"string\""
+
+    // TDZ shadowing hint on namespace.
+    let tdz_ns = ps_script("const skill = await skill.read({ name: 'specify' }); return skill;", tools.clone())
+    let tdz_ns_out = provide { Psychoscript(tdz_ns.tools.clone(), limits_default()), DtsMockTool, NoCancellation, std.sys.Clock.Live } {
+        Runtime.execute(tdz_ns)?
+    }
+    assert !tdz_ns_out.ok && tdz_ns_out.result_json.contains("\"hint\":\"Do not shadow tool namespace 'skill'")
+
+    // TDZ shadowing hint on underscore alias.
+    let tdz_alias = ps_script("const skill_read = await skill_read({ name: 'specify' }); return skill_read;", tools.clone())
+    let tdz_alias_out = provide { Psychoscript(tdz_alias.tools.clone(), limits_default()), DtsMockTool, NoCancellation, std.sys.Clock.Live } {
+        Runtime.execute(tdz_alias)?
+    }
+    assert !tdz_alias_out.ok && tdz_alias_out.result_json.contains("\"hint\":\"Do not shadow 'skill_read'")
+
+    // Calling .read() on api() string hint.
+    let api_call = ps_script("const s = await api('skill'); return await s.read({ name: 'specify' });", tools.clone())
+    let api_call_out = provide { Psychoscript(api_call.tools.clone(), limits_default()), DtsMockTool, NoCancellation, std.sys.Clock.Live } {
+        Runtime.execute(api_call)?
+    }
+    assert !api_call_out.ok && api_call_out.result_json.contains("api() returns a .d.ts documentation string")
+
+    // Unrelated error emits no hint.
+    let plain_err = ps_script("throw new Error('boom');", tools)
+    let plain_out = provide { Psychoscript(plain_err.tools.clone(), limits_default()), DtsMockTool, NoCancellation, std.sys.Clock.Live } {
+        Runtime.execute(plain_err)?
+    }
+    assert !plain_out.ok && !plain_out.result_json.contains("\"hint\"")
 }
 
 test "psychoscript prelude: refusing tool rejects Promise so .catch works" {

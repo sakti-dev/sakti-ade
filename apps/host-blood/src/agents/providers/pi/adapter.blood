@@ -242,7 +242,11 @@ pub fn pi_adapter_start(
         persistent: false,
     }
     let setup_deadline = ps_deadline(PA_SETUP_TIMEOUT_MS)
-    let turn_deadline = ps_deadline(PA_TURN_TIMEOUT_MS)
+    let turn_deadline = match request.turn_timeout_ms {
+        .Some(0u64) => std.u64.MAX,
+        .Some(ms) => ps_deadline(ms),
+        .None => ps_deadline(PA_TURN_TIMEOUT_MS),
+    }
     let boundary = PiSessionBoundary {}
     let provider = ""
     let model_id = ""
@@ -515,7 +519,11 @@ pub fn pi_adapter_start_codemode(
         persistent: false,
     }
     let setup_deadline = ps_deadline(PA_SETUP_TIMEOUT_MS)
-    let turn_deadline = ps_deadline(PA_TURN_TIMEOUT_MS)
+    let turn_deadline = match request.turn_timeout_ms {
+        .Some(0u64) => std.u64.MAX,
+        .Some(ms) => ps_deadline(ms),
+        .None => ps_deadline(PA_TURN_TIMEOUT_MS),
+    }
     let boundary = PiSessionBoundary {}
     let provider = ""
     let model_id = ""
