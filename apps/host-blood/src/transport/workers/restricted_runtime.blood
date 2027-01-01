@@ -51,7 +51,7 @@ priv layer RestrictedSkillTools(
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
         match call.name {
-            "skill.read" | "skill.list" | "read_skill" => host_blood.skills.role_skill_tool(
+            "skill.read" | "read_skill" => host_blood.skills.role_skill_tool(
                 call.args_json, host_blood.contracts.ToolkitRole.Worker,
                 [run.project_id.clone()],
             ),
@@ -175,7 +175,6 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
     tools.push("bash")
     tools.push("script.manage")
     tools.push("skill.read")
-    tools.push("skill.list")
     tools.push("read_skill")
     for name in host_blood.toolkits.workspace.git_tool_names() { tools.push(name.clone()) }
     if host_blood.toolkits.codemode.scanner_from_env().is_some() {

@@ -4,18 +4,11 @@ pub fn verify_documents() -> Vec<ToolDeclaration> {
     [
         ToolDeclaration {
             name: "skill.read", r#namespace: .Some("skill"),
-            summary: "Read an enabled Host skill's SKILL.md or a supporting relative file.",
-            guidelines: ["Use its exact name; omit path to read SKILL.md."],
-            examples: ["return await skill.read({ name: 'code-review' });"],
-            input_schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}",
-            inline_eligible: false,
-        },
-        ToolDeclaration {
-            name: "skill.list", r#namespace: .Some("skill"),
-            summary: "List enabled Host skills with their descriptions.",
-            guidelines: ["Optional offset paginates when more than 24 skills are enabled."],
-            examples: ["return await skill.list({});"],
-            input_schema: "{\"type\":\"object\",\"properties\":{\"offset\":{\"type\":\"integer\"}},\"required\":[],\"additionalProperties\":false}",
+            summary: "Load an enabled Host skill's SKILL.md and list its supporting file paths.",
+            guidelines: ["Pass only the exact skill name. Read supporting files listed in <skill_files> using read({ path })."],
+            examples: ["return await skill.read({ name: 'codedb' });"],
+            input_schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"],\"additionalProperties\":false}",
+            output_schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"directory\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"name\",\"directory\",\"content\"],\"additionalProperties\":false}",
             inline_eligible: false,
         },
         ToolDeclaration {

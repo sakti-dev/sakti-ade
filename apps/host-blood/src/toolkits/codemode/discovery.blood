@@ -351,13 +351,13 @@ pub fn parse_tool_call_args(catalog: Catalog, args_json: str) -> ToolCallTarget 
 }
 
 /// Render the discovery response with namespaces, schemas and preserved JS bindings.
-priv const DTS_NS_BUDGET: u64 = 4096u64
+priv const DTS_NS_BUDGET: u64 = 8192u64
 
 /// Convert a JSON Schema fragment into a compact TypeScript type expression.
 /// Handles `const`, `enum`, `oneOf`, `anyOf`, nullable `type: [...]`, arrays,
 /// typed `additionalProperties` (`Record<string, T>`), and nested objects.
 priv fn dts_type_of_schema(schema_json: str, omit_project: bool, depth: u64) -> str {
-    if depth >= 5u64 { return "unknown" }
+    if depth >= 10u64 { return "unknown" }
     let trimmed = schema_json.trim()
     if trimmed.is_empty() || trimmed == "{}" { return "Record<string, unknown>" }
     let src = std.bytes.of_str(trimmed)
@@ -585,9 +585,7 @@ pub fn render_dts(
     if include_header {
         let example_call = if !tools.is_empty() {
             let first = tools[0u64].clone()
-            if first.name == "skill.read" {
-                "await skill.read({ name: \"specify\" })"
-            } else if !first.examples.is_empty() {
+            if !first.examples.is_empty() {
                 let ex = first.examples[0u64].trim()
                 if ex.starts_with("return ") {
                     ex[7u64..ex.len()].clone()
@@ -600,7 +598,7 @@ pub fn render_dts(
                 "await ${first.name}({ /* ... */ })"
             }
         } else {
-            "await skill.read({ name: \"specify\" })"
+            "await api(\"skill\")"
         }
         lines.push("// Declarations only (string, not callable). Call global bindings directly:")
         lines.push("//   ${example_call}")

@@ -50,7 +50,7 @@ pub layer CodeModeTools(path: str): host_blood.toolkits.codemode.ToolDispatcher 
         if host_blood.toolkits.codemode.model_tool_names().contains(call.name.clone()) {
             return host_blood.toolkits.codemode.tool(scope, call)
         }
-        if call.name == "read_skill" || call.name == "skill.read" || call.name == "skill.list" {
+        if call.name == "read_skill" || call.name == "skill.read" {
             let loaded = Store.for_mission(scope.mission_id.clone()) catch {
                 _ => return host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"skill_unavailable\"}" },
             }

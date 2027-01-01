@@ -270,14 +270,14 @@ test "render_available_skills_block and real_skill_tool_reply serve codedb skill
         )?
         let block = host_blood.run_cli.render_available_skills_block(sdir.clone())
         assert block.contains("<available_skills>")
-        assert block.contains("`codedb`")
+        assert block.contains("<name>codedb</name>")
         assert block.contains("Explore indexed repositories efficiently")
 
-        let .Some(listed) = host_blood.run_cli.real_skill_tool_reply(
+        let list_removed = host_blood.run_cli.real_skill_tool_reply(
             sdir.clone(),
             host_blood.toolkits.codemode.ToolCall { call_id: 1u64, name: "skill.list", args_json: "{}" },
-        ) else { assert false; return }
-        assert listed.ok && listed.result_json.contains("codedb")
+        )
+        assert list_removed.is_none()
 
         let .Some(read_ok) = host_blood.run_cli.real_skill_tool_reply(
             sdir.clone(),
@@ -346,5 +346,39 @@ test "sandbox_tool_reply returns specific diagnostic for backspace control chara
         assert reply.result_json.contains("\"code\":\"invalid_request\"")
         assert reply.result_json.contains("0x08")
         assert reply.result_json.contains("double-escape")
+    }
+}
+
+test "real_skill_tool_reply_for_role returns OpenCode skill_content with real paths and refuses path arg" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sakti-cli-opencode-skill-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let skills_root = std.path.join(dir.path(), "skills")
+        host_blood.skills.materialize_builtin_skills(skills_root.clone())
+        let .Some(spec_reply) = host_blood.run_cli.real_skill_tool_reply_for_role(
+            .None,
+            .Specify,
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 1u64, name: "skill.read",
+                args_json: "{\"name\":\"specify\"}",
+            },
+            .Some(skills_root.clone()),
+        ) else { assert false; return }
+        assert spec_reply.ok
+        assert spec_reply.result_json.contains("<skill_content")
+        assert spec_reply.result_json.contains("references/orchestration-modes.md")
+        assert !spec_reply.result_json.contains("skill://")
+
+        let .Some(path_refused) = host_blood.run_cli.real_skill_tool_reply_for_role(
+            .None,
+            .Specify,
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 2u64, name: "skill.read",
+                args_json: "{\"name\":\"specify\",\"path\":\"references/orchestration-modes.md\"}",
+            },
+            .Some(skills_root),
+        ) else { assert false; return }
+        assert !path_refused.ok
+        assert path_refused.result_json.contains("invalid_request")
     }
 }

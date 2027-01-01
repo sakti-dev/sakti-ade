@@ -364,4 +364,14 @@ test "discovery: format dts validates arguments, renders rich TS schemas, and by
     let compact_long = render_dts([long_doc], false, false, false)
     assert compact_long.contains("...")
     assert !compact_long.contains("Second line")
+
+    // Verify deeply nested specify.submit schema preserves all OrchestrationStep branches instead of `unknown`.
+    let sub_cat = catalog_of(["specify.submit"])?
+    let sub_docs = declared_documents(.Leader)
+    let sub_dts = discovery_dts(sub_cat, sub_docs.view_of(), cd_ns.view_of(), "specify", false)?
+    assert sub_dts.contains("contract_freeze")
+    assert sub_dts.contains("work_slice")
+    assert sub_dts.contains("project_id")
+    assert sub_dts.contains("agent_id")
+    assert !sub_dts.contains("steps: unknown")
 }

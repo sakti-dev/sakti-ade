@@ -78,7 +78,7 @@ priv layer VerifyReviewEvidenceTools(
         let is_ext_codedb = core && host_blood.toolkits.codemode.has_codedb_external_root(call.clone())
         let is_ext_ws = core && host_blood.external_workspace_operand(call.clone())
         let is_ext_call = is_ext_codedb || is_ext_ws
-        let skill = call.name == "skill.read" || call.name == "skill.list"
+        let skill = call.name == "skill.read"
         if !core && !skill && call.name != "verify.commit" && call.name != "verify.diff" && call.name != "verify.submit_verdict" {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }

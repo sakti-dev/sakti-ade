@@ -244,27 +244,8 @@ priv fn delivery_canonical_tool(
     request: ReadSkillRequest,
 ) -> host_blood.toolkits.codemode.ToolReply needs { Delivery } {
     match request {
-        .List(offset) => {
-            let items = Delivery.list(scope.clone()) catch {
-                error => return delivery_refused(delivery_skill_error_code(error)),
-            }
-            let entries: Vec<SkillListEntry> = []
-            for item in items.view_of() {
-                entries.push(SkillListEntry {
-                    name: item.name.clone(), description: item.description.clone(),
-                })
-            }
-            let merged = merge_builtin_skill_entries(entries, .Worker)
-            let encoded = std.json.encode(read_skill_page(merged, offset))
-            if encoded.len() > READ_SKILL_REPLY_BYTES {
-                return delivery_refused("skill_unavailable")
-            }
-            host_blood.toolkits.codemode.ToolReply { ok: true, result_json: encoded }
-        },
-        .Read { name: name, path: path } => {
-            if !read_skill_valid_path(path.clone()) {
-                return delivery_refused("skill_file_unavailable")
-            }
+        .Read { name: name } => {
+            let path = READ_SKILL_DEFAULT_PATH.clone()
             let pinned = Delivery.read_workflow(
                 scope.clone(), SkillIdentity.Name(name.clone()), Option.None,
                 Option.Some(path.clone()),
@@ -284,26 +265,17 @@ priv fn delivery_canonical_tool(
                 if item.name == name { found = .Some(item.clone()) }
             }
             let .Some(item) = found else {
-                if builtin_skill_read(name.clone(), path.clone(), .Worker) is .Some((bid, content)) {
+                if builtin_skill_load(name.clone(), .Worker, .None) is .Some((bid, _, content)) {
                     return delivery_canonical_document(name, path, content, bid, 1u64)
                 }
                 return delivery_refused("skill_unavailable")
             }
-            if path == READ_SKILL_DEFAULT_PATH {
-                let version = Delivery.read(scope, item.skill_id.clone()) catch {
-                    error => return delivery_refused(delivery_skill_error_code(error)),
-                }
-                return delivery_canonical_document(
-                    name, path, version.markdown, item.skill_id, version.revision,
-                )
-            }
-            let document = Delivery.read_file(scope, item.skill_id.clone(), path.clone()) catch {
-                SkillError.UnknownSkill => return delivery_refused("skill_file_unavailable"),
-                SkillError.InvalidRequest => return delivery_refused("skill_file_unavailable"),
+            let version = Delivery.read(scope, item.skill_id.clone()) catch {
                 error => return delivery_refused(delivery_skill_error_code(error)),
             }
+            let wrapped = format_skill_content(name.clone(), name.clone(), version.markdown, [])
             delivery_canonical_document(
-                name, path, document.content, document.skill_id, document.revision,
+                name, path, wrapped, item.skill_id, version.revision,
             )
         },
     }

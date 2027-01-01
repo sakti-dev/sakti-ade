@@ -418,7 +418,6 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
                 tools.push("write")
                 tools.push("script.manage")
                 tools.push("skill.read")
-                tools.push("skill.list")
                 for name in worker_coordination_tool_names() { tools.push(name.clone()) }
                 for name in host_blood.toolkits.workspace.git_tool_names() { tools.push(name.clone()) }
                 for name in worker_scan_tool_names() { tools.push(name.clone()) }

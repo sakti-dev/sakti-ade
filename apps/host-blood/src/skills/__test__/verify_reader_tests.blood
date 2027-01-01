@@ -14,22 +14,15 @@ test "local Skill inventory accepts standalone absolute XDG and ignores relative
     }
 }
 
-test "Verify skill listing accepts null and clamps the offset" {
-    assert verify_skill_request("skill.list", "{}") is .Some(.List(0u64))
-    assert verify_skill_request("skill.list", "{\"offset\":null}") is .Some(.List(0u64))
-    assert verify_skill_request("skill.list", "{\"offset\":9999}") is .Some(.List(8192u64))
-    assert verify_skill_request("skill.list", "{\"offset\":-1}") is .None
-    assert verify_skill_request("skill.list", "{\"name\":\"test\"}") is .None
-}
-
-test "Verify skill reads require a name and default the supporting file path" {
-    match verify_skill_request("skill.read", "{\"name\":\"test\",\"path\":null}") {
-        .Some(.Read { name, path }) => {
+test "Verify skill reads require a name only and reject skill.list and path" {
+    assert verify_skill_request("skill.list", "{}") is .None
+    match verify_skill_request("skill.read", "{\"name\":\"test\"}") {
+        .Some(.Read { name }) => {
             assert name == "test"
-            assert path == "SKILL.md"
         },
         _ => assert false,
     }
+    assert verify_skill_request("skill.read", "{\"name\":\"test\",\"path\":\"notes.md\"}") is .None
     assert verify_skill_request("skill.read", "{\"path\":\"notes.md\"}") is .None
     assert verify_skill_request("skill.read", "{\"name\":\" \"}") is .None
     assert verify_skill_request("skill.read", "{\"name\":\"test\",\"offset\":0}") is .None
@@ -39,7 +32,7 @@ test "Verify skill reads require a name and default the supporting file path" {
 @std.Json(deny_unknown_fields)
 priv struct VrTestRead {
     pub name: str,
-    pub path: str,
+    pub directory: str,
     pub content: str,
 }
 
@@ -142,41 +135,26 @@ test "Verify catalog keeps enabled managed and local skills, first name wins, an
             Registry.Sqlite(path.clone()), SkillInstall.Sqlite(path.clone()),
             PackageSource.Fixture(""), SkillFs.Host,
         } {
-            let listed = verify_skill_tool("skill.list", "{}", root.clone(), roots.clone())
-            assert listed.ok
-            let page = std.json.decode<SkillListReply>(listed.result_json.clone()) ?? assert false
-            assert page.next_offset is .None
-            assert page.skills.len() == 3u64
-            assert page.skills[0].name == "Local Skill"
-            assert page.skills[0].description == "Imported local skill."
-            assert page.skills[1].name == "codedb"
-            assert page.skills[2].name == "enabled"
-            assert page.skills[2].description == "Use when checking an enabled skill."
+            let list_removed = verify_skill_tool("skill.list", "{}", root.clone(), roots.clone())
+            assert !list_removed.ok
+            let list_err = std.json.decode<VrTestRefusal>(list_removed.result_json.clone()) ?? assert false
+            assert list_err.code == "unknown_tool"
 
             let read = verify_skill_tool(
                 "skill.read", "{\"name\":\"enabled\"}", root.clone(), roots.clone(),
             )
             assert read.ok
             let document = std.json.decode<VrTestRead>(read.result_json.clone()) ?? assert false
-            assert document.path == "SKILL.md"
-            assert document.content == "---\nname: enabled\ndescription: Use  when checking an enabled skill.\n---\nEnabled skill"
-            let notes = verify_skill_tool(
+            assert document.directory == enabled_dir
+            assert document.content.contains("<skill_content name=\"enabled\">")
+            assert document.content.contains("Enabled skill")
+            assert document.content.contains("references/notes.md")
+            let path_rejected = verify_skill_tool(
                 "skill.read", "{\"name\":\"enabled\",\"path\":\"references/notes.md\"}", root.clone(), roots.clone(),
             )
-            let notes_doc = std.json.decode<VrTestRead>(notes.result_json.clone()) ?? assert false
-            assert notes_doc.content == "Supporting notes"
-            let local_notes = verify_skill_tool(
-                "skill.read", "{\"name\":\"Local Skill\",\"path\":\"references/notes.md\"}", root.clone(), roots.clone(),
-            )
-            let local_doc = std.json.decode<VrTestRead>(local_notes.result_json.clone()) ?? assert false
-            assert local_doc.content == "Local notes"
-
-            let symlink_read = verify_skill_tool(
-                "skill.read", "{\"name\":\"enabled\",\"path\":\"references/notes.link.md\"}", root.clone(), roots.clone(),
-            )
-            assert symlink_read.ok
-            let symlink_err = std.json.decode<VrTestError>(symlink_read.result_json.clone()) ?? assert false
-            assert symlink_err.error == "skill_file_unavailable"
+            assert !path_rejected.ok
+            let path_err = std.json.decode<VrTestRefusal>(path_rejected.result_json.clone()) ?? assert false
+            assert path_err.code == "invalid_request"
             let disabled_read = verify_skill_tool(
                 "skill.read", "{\"name\":\"disabled\"}", root.clone(), roots.clone(),
             )
@@ -193,25 +171,13 @@ test "Verify catalog keeps enabled managed and local skills, first name wins, an
             let missing_err = std.json.decode<VrTestError>(missing_read.result_json.clone()) ?? assert false
             assert missing_err.error == "skill_unavailable"
 
-            let missing_file = verify_skill_tool(
-                "skill.read", "{\"name\":\"enabled\",\"path\":\"references/missing.md\"}",
-                root.clone(), roots.clone(),
-            )
-            let missing_file_err = std.json.decode<VrTestError>(missing_file.result_json.clone()) ?? assert false
-            assert missing_file_err.error == "skill_file_unavailable"
-
-            // Disabling the local row removes it from the next listing and read.
+            // Disabling the local row removes it from reads.
             vr_test_exec(path.clone(), "DELETE FROM local_skill_enablement WHERE id = '${local_id}'")?
             let after_disable = verify_skill_tool(
                 "skill.read", "{\"name\":\"Local Skill\"}", root.clone(), roots.clone(),
             )
             let after_err = std.json.decode<VrTestError>(after_disable.result_json.clone()) ?? assert false
             assert after_err.error == "skill_unavailable"
-            let after_list = verify_skill_tool("skill.list", "{}", root.clone(), roots.clone())
-            let after_page = std.json.decode<SkillListReply>(after_list.result_json.clone()) ?? assert false
-            assert after_page.skills.len() == 2u64
-            assert after_page.skills[0].name == "codedb"
-            assert after_page.skills[1].name == "enabled"
 
             // Disabling every remaining enabled user row leaves only built-in `codedb`.
             vr_test_exec(path.clone(), "
@@ -224,17 +190,10 @@ test "Verify catalog keeps enabled managed and local skills, first name wins, an
             assert !emptied_read.ok
             let emptied_err = std.json.decode<VrTestRefusal>(emptied_read.result_json.clone()) ?? assert false
             assert emptied_err.code == "skill_unavailable"
-            let emptied_list = verify_skill_tool("skill.list", "{}", root.clone(), roots.clone())
-            assert emptied_list.ok
-            let emptied_page = std.json.decode<SkillListReply>(emptied_list.result_json.clone()) ?? assert false
-            assert emptied_page.skills.len() == 1u64
-            assert emptied_page.skills[0].name == "codedb"
-            assert emptied_page.next_offset is .None
-
-            let malformed = verify_skill_tool("skill.list", "{\"name\":\"x\"}", root.clone(), roots.clone())
-            assert !malformed.ok
-            let refusal = std.json.decode<VrTestRefusal>(malformed.result_json.clone()) ?? assert false
-            assert refusal.code == "invalid_request"
+            let builtin_read = verify_skill_tool("skill.read", "{\"name\":\"codedb\"}", root.clone(), roots.clone())
+            assert builtin_read.ok
+            let builtin_doc = std.json.decode<VrTestRead>(builtin_read.result_json.clone()) ?? assert false
+            assert builtin_doc.content.contains("<skill_content name=\"codedb\">")
         }
     }
 }
@@ -266,21 +225,10 @@ test "Verify catalog includes enabled Registry skills with pinned supporting fil
             Registry.Sqlite(path.clone()), SkillInstall.Sqlite(path.clone()),
             PackageSource.Fixture(""), SkillFs.Host,
         } {
-            let listed = verify_skill_tool("skill.list", "{}", root.clone(), [])
-            assert listed.ok
-            let page = std.json.decode<SkillListReply>(listed.result_json.clone()) ?? assert false
-            assert page.skills.len() == 2u64
-            assert page.skills[0].name == "Registry Skill"
-            assert page.skills[1].name == "codedb"
             let read = verify_skill_tool("skill.read", "{\"name\":\"Registry Skill\"}", root.clone(), [])
             assert read.ok
             let document = std.json.decode<VrTestRead>(read.result_json.clone()) ?? assert false
-            assert document.content == "Registry body"
-            let missing = verify_skill_tool(
-                "skill.read", "{\"name\":\"Registry Skill\",\"path\":\"references/missing.md\"}", root.clone(), [],
-            )
-            let err = std.json.decode<VrTestError>(missing.result_json.clone()) ?? assert false
-            assert err.error == "skill_file_unavailable"
+            assert document.content.contains("Registry body")
         }
     }
 }
@@ -332,27 +280,20 @@ test "Verify reads legacy managed rows and SHA-256 local enablement without Regi
             Registry.Sqlite(path.clone()), SkillInstall.Sqlite(path.clone()),
             PackageSource.Fixture(""), SkillFs.Host,
         } {
-            let listed = verify_skill_tool("skill.list", "{}", root.clone(), roots.clone())
-            assert listed.ok
-            let page = std.json.decode<SkillListReply>(listed.result_json.clone()) ?? assert false
-            assert page.skills.len() == 3u64
-            assert page.skills[0].name == "Sha Local"
-            assert page.skills[1].name == "codedb"
-            assert page.skills[2].name == "legacy-skill"
-            assert page.skills[2].description == "Adopted from Rust."
             let legacy = verify_skill_tool(
-                "skill.read", "{\"name\":\"legacy-skill\",\"path\":\"references/notes.md\"}",
+                "skill.read", "{\"name\":\"legacy-skill\"}",
                 root.clone(), roots.clone(),
             )
             assert legacy.ok
             let legacy_doc = std.json.decode<VrTestRead>(legacy.result_json.clone()) ?? assert false
-            assert legacy_doc.content == "Legacy notes"
+            assert legacy_doc.content.contains("Legacy body")
+            assert legacy_doc.content.contains("references/notes.md")
             let local = verify_skill_tool(
                 "skill.read", "{\"name\":\"Sha Local\"}", root.clone(), roots.clone(),
             )
             assert local.ok
             let local_doc = std.json.decode<VrTestRead>(local.result_json.clone()) ?? assert false
-            assert local_doc.content == "---\nname: Sha Local\ndescription: SHA enabled.\n---\nSHA body"
+            assert local_doc.content.contains("SHA body")
         }
     }
 }

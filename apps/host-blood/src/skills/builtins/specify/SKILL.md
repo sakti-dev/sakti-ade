@@ -8,7 +8,7 @@ description: Run Sakti's Mission Specify phase as the Leader. Use before calling
 Follow the thin invariants in the system prompt (no edits to implementation source,
 tests, or build config; documentation such as `GLOSSARY.md` and ADRs is allowed
 when requested by the user or an active skill; ground all paths/references in
-evidence; load skills via `skill.read` / `read_skill`).
+evidence).
 
 ## 1. Ground on exploration before proposing
 
@@ -27,12 +27,11 @@ evidence; load skills via `skill.read` / `read_skill`).
 - If the request is already decided (or explicitly automated with no user),
   state assumptions and proceed directly to `specify.propose`.
 - **User workflow skills (e.g. `grill-with-docs`):** when a skill says to call
-  "the Skill tool", invoke `skill.read` / `read_skill` instead. Load every
-  chained skill it references before continuing. Do not call `specify.submit`
-  while an interview skill still has unresolved questions. Documentation writes
-  requested by the skill (e.g. `GLOSSARY.md`, ADRs) are allowed during Specify;
-  once resolved, carry every agreed term and ADR decision verbatim into
-  `specify.propose`.
+  "the Skill tool", invoke `skill.read` instead. Load every chained skill it
+  references before continuing. Do not call `specify.submit` while an interview
+  skill still has unresolved questions. Documentation writes requested by the
+  skill (e.g. `GLOSSARY.md`, ADRs) are allowed during Specify; once resolved,
+  carry every agreed term and ADR decision verbatim into `specify.propose`.
 
 ## 3. Stage the specification (`specify.propose`)
 
@@ -48,10 +47,10 @@ Every proposal should include:
 
 ## 4. Submit orchestration modes (`specify.submit`)
 
-When proposing `seq`, `dag`, and `max` previews, read
-[references/orchestration-modes.md](references/orchestration-modes.md) first for
-exact mode rules, `coverage` mapping, `contract_freeze` constraints, and
-anti-patterns.
+Read `references/orchestration-modes.md` once before calling `specify.submit`.
+When the saved revision, projects, and deliverables are already provided in the
+prompt (or by `orchestration.status`), go straight to `specify.submit` without
+probing speculative workspace files like `mission.json` or `spec.md`.
 
 ## 5. Launch Worker handoffs (`orchestration.launch`)
 

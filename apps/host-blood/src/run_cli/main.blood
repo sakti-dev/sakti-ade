@@ -61,6 +61,16 @@ priv struct CoversDeliverablesParams {
     pub projects: Vec<str>,
     pub deliverable_ids: Vec<str>,
     pub deliverable_projects: Vec<str>,
+    pub deliverable_requires: Vec<Vec<str>> = [],
+}
+
+@derive(std.Json)
+priv struct SubmissionAllModesParams {
+    pub expected_revision: u32 = 1u32,
+    pub projects: Vec<str>,
+    pub deliverable_ids: Vec<str>,
+    pub deliverable_projects: Vec<str>,
+    pub deliverable_requires: Vec<Vec<str>> = [],
 }
 
 @derive(std.Json)
@@ -347,6 +357,11 @@ priv fn sandbox_external_tool_reply(
             ok: false, result_json: "{\"code\":\"forbidden\"}",
         })
     }
+    if host_blood.skills.builtin_skills_root_from_env() is .Some(sr) {
+        if !external.allowed_paths.contains(sr.clone()) {
+            external.allowed_paths.push(sr)
+        }
+    }
     if call.name == "bash" {
         let .Some(raw_cwd) = host_blood.toolkits.workspace.readonly_bash_cwd(call.args_json.clone()) else {
             return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" })
@@ -446,12 +461,12 @@ pub fn render_available_skills_block_for_role(
     let lines: Vec<str> = []
     for entry in merged.view_of() {
         if !entry.description.is_empty() {
-            lines.push("- `${entry.name}`: ${entry.description}")
+            lines.push("  <skill>\n    <name>${entry.name}</name>\n    <description>${entry.description}</description>\n  </skill>")
         } else {
-            lines.push("- `${entry.name}`")
+            lines.push("  <skill>\n    <name>${entry.name}</name>\n  </skill>")
         }
     }
-    "Available skills (load a relevant skill with `skill.read({ name })` before acting when its description matches the task):\n<available_skills>\n${std.text.join(lines, "\n")}\n</available_skills>"
+    "Skills provide specialized instructions and workflows for specific tasks.\nUse `skill.read({ name })` to load a skill when a task matches its description, then read any supporting files listed in `<skill_files>` using `read({ path })`.\n<available_skills>\n${std.text.join(lines, "\n")}\n</available_skills>"
 }
 
 pub fn render_available_skills_block(skills_dir: str) -> str needs { std.sys.Fs } {
@@ -462,56 +477,48 @@ pub fn real_skill_tool_reply_for_role(
     skills_dir: Option<str>,
     role: host_blood.contracts.ToolkitRole,
     call: host_blood.toolkits.codemode.ToolCall,
+    builtin_root: Option<str> = .None,
 ) -> Option<host_blood.toolkits.codemode.ToolReply> needs { std.sys.Fs } {
     match call.name {
-        "skill.list" => {
-            let entries: Vec<host_blood.skills.SkillListEntry> = []
-            if skills_dir is .Some(sdir) {
-                if (try std.sys.Fs.list(sdir.clone())) is .Ok(dir_entries) {
-                    for entry in dir_entries.view_of() {
-                        if !valid_skill_name_token(entry.name.clone()) { continue }
-                        let skill_md = std.path.join(std.path.join(sdir.clone(), entry.name.clone()), "SKILL.md")
-                        let md_opt: Option<str> = try std.sys.Fs.read_text(skill_md)
-                        let .Some(md) = md_opt else { continue }
-                        let (fm_name, fm_desc) = parse_skill_frontmatter(md)
-                        entries.push(host_blood.skills.SkillListEntry {
-                            name: fm_name.unwrap_or(entry.name.clone()),
-                            description: fm_desc.unwrap_or(""),
-                        })
-                    }
-                }
-            }
-            let merged = host_blood.skills.merge_builtin_skill_entries(entries, role)
-            let parts: Vec<str> = []
-            for entry in merged.view_of() {
-                parts.push("{\"name\":${std.json.encode(entry.name.clone())},\"description\":${std.json.encode(entry.description.clone())}}")
-            }
-            .Some(host_blood.toolkits.codemode.ToolReply {
-                ok: true,
-                result_json: "{\"skills\":[${std.text.join(parts, ",")}]}",
-            })
-        },
         "skill.read" | "read_skill" => {
-            let .Some(raw_name) = extract_skill_read_name(call.args_json.clone()) else {
+            let .Some(raw_name) = extract_skill_read_name_strict(call.args_json.clone()) else {
                 return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" })
             }
             if !valid_skill_name_token(raw_name.clone()) {
                 return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" })
             }
             if skills_dir is .Some(sdir) {
-                let skill_md = std.path.join(std.path.join(sdir, raw_name.clone()), "SKILL.md")
-                let md_opt: Option<str> = try std.sys.Fs.read_text(skill_md)
+                let base_dir = std.path.join(sdir, raw_name.clone())
+                let skill_file = std.path.join(base_dir.clone(), "SKILL.md")
+                let md_opt: Option<str> = try std.sys.Fs.read_text(skill_file)
                 if md_opt is .Some(md) {
+                    let abs_dir = std.path.resolve(base_dir.clone()) ?? base_dir
+                    let files = host_blood.skills.scan_skill_files(abs_dir.clone(), 10u64)
+                    let content = host_blood.skills.format_skill_content(raw_name.clone(), abs_dir.clone(), md, files)
                     return .Some(host_blood.toolkits.codemode.ToolReply {
                         ok: true,
-                        result_json: "{\"name\":${std.json.encode(raw_name)},\"markdown\":${std.json.encode(md)}}",
+                        result_json: "{\"name\":${std.json.encode(raw_name)},\"directory\":${std.json.encode(abs_dir)},\"content\":${std.json.encode(content)}}",
                     })
                 }
             }
-            if host_blood.skills.builtin_skill_read(raw_name.clone(), "SKILL.md", role) is .Some((_, md)) {
+            if builtin_root.clone() is .Some(broot) {
+                let base_dir = std.path.join(broot, raw_name.clone())
+                let skill_file = std.path.join(base_dir.clone(), "SKILL.md")
+                let md_opt: Option<str> = try std.sys.Fs.read_text(skill_file)
+                if md_opt is .Some(md) && host_blood.skills.builtin_skill_load(raw_name.clone(), role, .Some(broot.clone())).is_some() {
+                    let abs_dir = std.path.resolve(base_dir.clone()) ?? base_dir
+                    let files = host_blood.skills.scan_skill_files(abs_dir.clone(), 10u64)
+                    let content = host_blood.skills.format_skill_content(raw_name.clone(), abs_dir.clone(), md, files)
+                    return .Some(host_blood.toolkits.codemode.ToolReply {
+                        ok: true,
+                        result_json: "{\"name\":${std.json.encode(raw_name)},\"directory\":${std.json.encode(abs_dir)},\"content\":${std.json.encode(content)}}",
+                    })
+                }
+            }
+            if host_blood.skills.builtin_skill_load(raw_name.clone(), role, builtin_root) is .Some((_, base_dir, content)) {
                 return .Some(host_blood.toolkits.codemode.ToolReply {
                     ok: true,
-                    result_json: "{\"name\":${std.json.encode(raw_name)},\"markdown\":${std.json.encode(md)}}",
+                    result_json: "{\"name\":${std.json.encode(raw_name)},\"directory\":${std.json.encode(base_dir)},\"content\":${std.json.encode(content)}}",
                 })
             }
             .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"not_found\"}" })
@@ -684,7 +691,7 @@ priv layer StaticMockDispatcher(
     ) -> host_blood.toolkits.codemode.ToolReply {
         let (repaired_call, repair_note) = host_blood.agents.repair_tool_call(call)
         let is_codedb = host_blood.toolkits.codemode.model_tool_names().contains(repaired_call.name.clone())
-        let is_skill = repaired_call.name == "skill.read" || repaired_call.name == "skill.list" || repaired_call.name == "read_skill"
+        let is_skill = repaired_call.name == "skill.read" || repaired_call.name == "read_skill"
         let mock_present = has_mock_for_tool(mocks.view_of(), repaired_call.name.clone())
         let data_for_ext = codedb_state_dir.clone().unwrap_or(root_dir.clone())
         let reply = if is_codedb && !mock_present && codedb_state_dir.clone() is .Some(cd_state) {
@@ -694,7 +701,8 @@ priv layer StaticMockDispatcher(
             }
         } else if is_skill && !mock_present {
             let sdir_skills = skills_dir_for_eval(root_dir.clone())
-            match real_skill_tool_reply_for_role(sdir_skills, role, repaired_call.clone()) {
+            let builtin_root = host_blood.skills.builtin_skills_root_from_env()
+            match real_skill_tool_reply_for_role(sdir_skills, role, repaired_call.clone(), builtin_root) {
                 .Some(r) => r,
                 .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
             }
@@ -719,6 +727,11 @@ priv layer StaticMockDispatcher(
             match live_read_tool_reply(root_dir.clone(), repaired_call.name.clone(), repaired_call.args_json.clone()) {
                 .Some(r2) => r2,
                 .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
+            }
+        } else if !mock_present && (repaired_call.name == "read" || repaired_call.name == "ls") {
+            host_blood.toolkits.codemode.ToolReply {
+                ok: false,
+                result_json: "{\"code\":\"not_found\",\"message\":\"no workspace files mounted\"}",
             }
         } else {
             resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json)
@@ -747,12 +760,13 @@ priv layer NeverCancelled: host_blood.toolkits.codemode.Cancellation {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct SkillReadArgs {
     pub name: Option<str> = .None,
     pub skill: Option<str> = .None,
 }
 
-priv fn extract_skill_read_name(args_json: str) -> Option<str> {
+priv fn extract_skill_read_name_strict(args_json: str) -> Option<str> {
     let args = match try std.json.decode<SkillReadArgs>(args_json) {
         .Ok(a) => a,
         .Err(_) => return .None,
@@ -764,6 +778,10 @@ priv fn extract_skill_read_name(args_json: str) -> Option<str> {
         return .Some(s.trim())
     }
     .None
+}
+
+priv fn extract_skill_read_name(args_json: str) -> Option<str> {
+    extract_skill_read_name_strict(args_json)
 }
 
 priv layer TraceCodeModeObserver(
@@ -1093,6 +1111,67 @@ priv fn mode_steps(
     out
 }
 
+priv fn max_worker_parallel_width(
+    steps: Vec<host_blood.missions.specify.OrchestrationStep>,
+    ancestors: Map<str, Vec<str>>,
+) -> u64 {
+    let worker_ids: Vec<str> = []
+    for step in steps.view_of() {
+        match step {
+            .WorkSlice { id, .. } => worker_ids.push(id.clone()),
+            _ => (),
+        }
+    }
+    let depth_counts: Map<u64, u64> = Map.new()
+    let max_width: u64 = 0u64
+    for id in worker_ids.view_of() {
+        let anc = ancestors.lookup(id.clone()).unwrap_or([])
+        let level: u64 = anc.len()
+        let next = depth_counts.lookup(level).unwrap_or(0u64) + 1u64
+        depth_counts.insert(level, next)
+        if next > max_width {
+            max_width = next
+        }
+    }
+    max_width
+}
+
+priv fn build_deliverables(
+    ids: Vec<str>,
+    projects: Vec<str>,
+    reqs: Vec<Vec<str>>,
+) -> Vec<host_blood.missions.specify.Deliverable> {
+    let deliverables: Vec<host_blood.missions.specify.Deliverable> = []
+    for i in 0u64..ids.len() {
+        let .Some(did) = ids.get_cloned(i) else { continue }
+        let dproj = projects.get_cloned(i).unwrap_or("")
+        let dreq = reqs.get_cloned(i).unwrap_or([])
+        deliverables.push(host_blood.missions.specify.Deliverable {
+            id: did,
+            title: "",
+            project_id: dproj,
+            r#requires: dreq,
+        })
+    }
+    deliverables
+}
+
+priv fn normalize_modes(
+    modes: host_blood.missions.specify.OrchestrationModes,
+) -> host_blood.missions.specify.OrchestrationModes {
+    let seq_steps = mode_steps(modes.clone(), "seq")
+    let dag_steps = mode_steps(modes.clone(), "dag")
+    let max_steps = mode_steps(modes.clone(), "max")
+    let seq_builder = modes.seq.builder.clone()
+    seq_builder.agent_id = normalize_worker_id(seq_builder.agent_id)
+    host_blood.missions.specify.OrchestrationModes {
+        seq: host_blood.missions.specify.SequentialPlan { builder: seq_builder, steps: seq_steps },
+        dag: host_blood.missions.specify.ParallelPlan { steps: dag_steps },
+        max: host_blood.missions.specify.ParallelPlan { steps: max_steps },
+        coverage: modes.coverage.clone(),
+    }
+}
+
 priv fn max_parallel_width(ancestors: Map<str, Vec<str>>) -> u64 {
     let depth_counts: Map<u64, u64> = Map.new()
     let max_width: u64 = 0u64
@@ -1284,17 +1363,9 @@ pub fn validate_dag_request(req: ValidateDagRequest) -> ValidateDagResponse {
                 return dag_err("covers_deliverables:${params.mode}", 0.0, "coverage_required")
             }
             let steps = mode_steps(sub.modes.clone(), params.mode.clone())
-            let deliverables: Vec<host_blood.missions.specify.Deliverable> = []
-            for i in 0u64..params.deliverable_ids.len() {
-                let .Some(did) = params.deliverable_ids.get_cloned(i) else { continue }
-                let dproj = params.deliverable_projects.get_cloned(i).unwrap_or("")
-                deliverables.push(host_blood.missions.specify.Deliverable {
-                    id: did,
-                    title: "",
-                    project_id: dproj,
-                    r#requires: [],
-                })
-            }
+            let deliverables = build_deliverables(
+                params.deliverable_ids, params.deliverable_projects, params.deliverable_requires,
+            )
             let anc: Map<str, Vec<str>> = if params.mode == "seq" {
                 if host_blood.missions.specify.validate_seq_steps(steps.clone()) is .Some(err) {
                     return dag_err("covers_deliverables:seq", 0.0, err)
@@ -1350,6 +1421,32 @@ pub fn validate_dag_request(req: ValidateDagRequest) -> ValidateDagResponse {
                 .Some(err) => dag_err("disjoint_parallel_scopes:${params.mode}", 0.0, err),
             }
         },
+        "valid_submission_all_modes" => {
+            let params = match try std.json.decode<SubmissionAllModesParams>(req.params_json) {
+                .Ok(p) => p,
+                .Err(_) => return dag_err("valid_submission_all_modes", 0.0, "invalid SubmissionAllModesParams json"),
+            }
+            let .Some(sub) = extract_submit_orchestration(req.final_text) else {
+                return dag_err("valid_submission_all_modes", 0.0, "missing SubmitOrchestration json")
+            }
+            if sub.revision != params.expected_revision {
+                return dag_err("valid_submission_all_modes", 0.0, "wrong_revision:${sub.revision}")
+            }
+            let deliverables = build_deliverables(
+                params.deliverable_ids, params.deliverable_projects, params.deliverable_requires,
+            )
+            let normalized = normalize_modes(sub.modes)
+            match host_blood.missions.specify.validate_orchestration_preview(normalized, params.projects, deliverables) {
+                .None => dag_ok("valid_submission_all_modes", 1.0, "all modes valid at revision ${sub.revision}"),
+                .Some(issue) => {
+                    let prefix = match issue.mode {
+                        .Some(m) => "${m}:",
+                        .None => "",
+                    }
+                    dag_err("valid_submission_all_modes", 0.0, "${prefix}${issue.error}")
+                },
+            }
+        },
         "dag_parallelism_quality" => {
             let params = match try std.json.decode<ParallelismParams>(req.params_json) {
                 .Ok(p) => p,
@@ -1359,17 +1456,17 @@ pub fn validate_dag_request(req: ValidateDagRequest) -> ValidateDagResponse {
                 return dag_err("dag_parallelism_quality:${params.mode}", 0.0, "missing SubmitOrchestration json")
             }
             let steps = mode_steps(sub.modes, params.mode.clone())
-            let anc = match host_blood.missions.specify.validate_parallel_steps(steps, params.projects, params.mode == "max") {
+            let anc = match host_blood.missions.specify.validate_parallel_steps(steps.clone(), params.projects, params.mode == "max") {
                 .Ok(map) => map,
                 .Err(err) => return dag_err("dag_parallelism_quality:${params.mode}", 0.0, err),
             }
-            let width = max_parallel_width(anc)
+            let width = max_worker_parallel_width(steps, anc)
             let denom = if params.min_width > 0u64 { params.min_width.to_f64() } else { 1.0 }
             let score = clamp_unit(width.to_f64() / denom)
             if width >= params.min_width {
-                dag_ok("dag_parallelism_quality:${params.mode}", score, "max_width=${width} >= min_width=${params.min_width}")
+                dag_ok("dag_parallelism_quality:${params.mode}", score, "worker_max_width=${width} >= min_width=${params.min_width}")
             } else {
-                dag_err("dag_parallelism_quality:${params.mode}", score, "max_width=${width} < min_width=${params.min_width}")
+                dag_err("dag_parallelism_quality:${params.mode}", score, "worker_max_width=${width} < min_width=${params.min_width}")
             }
         },
         "valid_launch_handoffs" => validate_launch_handoffs_request(req.params_json, req.final_text),
@@ -1390,6 +1487,9 @@ priv fn print_usage() needs { std.sys.Stdio } {
 priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs {
     std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
 } {
+    if host_blood.skills.builtin_skills_root_from_env() is .Some(skills_root) {
+        host_blood.skills.materialize_builtin_skills(skills_root)
+    }
     let .Some(provider) = parse_provider(req.provider.clone()) else {
         return .Err("unknown provider: ${req.provider}")
     }
@@ -1405,6 +1505,8 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
     let effective_prompt = if !req.tool_free && !req.allowed_tools.is_empty() {
         let env_root = if req.sandbox_dir.is_some() {
             "sandbox (granted workspace root)"
+        } else if req.isolate_cwd {
+            "sandbox (no workspace files mounted)"
         } else {
             req.cwd.clone()
         }
@@ -1422,7 +1524,7 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
         let model_hint = req.model.clone().unwrap_or(req.provider.clone())
         let overlay = host_blood.agents.render_family_overlay(model_hint)
         let overlay_part = if overlay.is_empty() { "" } else { "\n\n${overlay}" }
-        let skills_part = if req.allowed_tools.contains("skill.read") || req.allowed_tools.contains("skill.list") {
+        let skills_part = if req.allowed_tools.contains("skill.read") {
             let sd = skills_dir_for_eval(req.cwd.clone())
             let block = render_available_skills_block_for_role(sd, toolkit_role_for_agent(parsed_role))
             if block.is_empty() { "" } else { "\n\n${block}" }

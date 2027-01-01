@@ -31,6 +31,18 @@ test "built-in skills expose codedb to all roles and specify (+ references) to S
     assert builtin_skill_read("specify", "SKILL.md", .Worker).is_none()
     assert builtin_skill_read("codedb", "../secret", .Verify).is_none()
 
+    // OpenCode-style <skill_content> wrapper lists real supporting file paths.
+    let .Some((lid, base_dir, content)) = builtin_skill_load("specify", .Specify, .Some("/tmp/sakti-home/skills")) else {
+        assert false
+        return
+    }
+    assert lid == "builtin:specify"
+    assert base_dir == "/tmp/sakti-home/skills/specify"
+    assert content.contains("<skill_content name=\"specify\">")
+    assert content.contains("Base directory for this skill: /tmp/sakti-home/skills/specify")
+    assert content.contains("<file>/tmp/sakti-home/skills/specify/references/orchestration-modes.md</file>")
+    assert !content.contains("skill://")
+
     // User-installed skill with the same name wins over the built-in entry.
     let overridden = merge_builtin_skill_entries([
         SkillListEntry { name: "codedb", description: "custom user override" },
@@ -40,6 +52,28 @@ test "built-in skills expose codedb to all roles and specify (+ references) to S
 
     let block = render_builtin_skills_block(.Specify)
     assert block.contains("<available_skills>")
-    assert block.contains("`codedb`")
-    assert block.contains("`specify`")
+    assert block.contains("<name>codedb</name>")
+    assert block.contains("<name>specify</name>")
+}
+
+test "materialize_builtin_skills writes real files and preserves user overrides" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sakti-builtin-skills")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let skills_root = std.path.join(dir.path(), "skills")
+        materialize_builtin_skills(skills_root.clone())
+        let spec_md = std.path.join(skills_root.clone(), "specify/SKILL.md")
+        let modes_md = std.path.join(skills_root.clone(), "specify/references/orchestration-modes.md")
+        assert (std.sys.Fs.exists(spec_md) ?? false)
+        assert (std.sys.Fs.exists(modes_md) ?? false)
+        let scanned = scan_skill_files(std.path.join(skills_root.clone(), "specify"), 10u64)
+        assert scanned.len() == 1u64
+        assert scanned[0u64] == modes_md
+
+        // User edit inside materialized built-in survives re-materialization.
+        let _ = try std.sys.write_text(modes_md.clone(), "user custom modes")
+        materialize_builtin_skills(skills_root)
+        let kept = std.sys.Fs.read_text(modes_md) ?? ""
+        assert kept == "user custom modes"
+    }
 }

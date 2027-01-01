@@ -103,7 +103,7 @@ priv fn drive_exploration(
     let grant = host_blood.contracts.TurnGrant {
         scope: host_blood.contracts.RunScope { mission_id: request_id.clone(), attempt_id: request_id.clone() },
         tools: [
-            "workspace.read_text", "workspace.search_text", "read_skill", "skill.read", "skill.list",
+            "workspace.read_text", "workspace.search_text", "read_skill", "skill.read",
             "read", "ls", "bash", "subagent.run", "provider.list", "project.list", "project.open",
             "mission.list", "mission.get", "mission.propose", "worker.list", "worker.status", "worker.read",
         ],

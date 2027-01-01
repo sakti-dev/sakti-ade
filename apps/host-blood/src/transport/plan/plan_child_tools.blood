@@ -35,7 +35,7 @@ pub layer CaptainRoleTools(
         scope: host_blood.contracts.RunScope,
         call: host_blood.toolkits.codemode.ToolCall,
     ) -> host_blood.toolkits.codemode.ToolReply {
-        if call.name == "skill.read" || call.name == "skill.list" || call.name == "read_skill" {
+        if call.name == "skill.read" || call.name == "read_skill" {
             return host_blood.skills.role_skill_tool(
                 call.args_json, host_blood.contracts.ToolkitRole.Plan, project_ids.clone(),
             )

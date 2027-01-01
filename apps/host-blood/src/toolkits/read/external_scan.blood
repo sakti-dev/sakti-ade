@@ -66,7 +66,9 @@ pub const EXTERNAL_PRIVATE_PATHS: Vec<str> = [
 ]
 
 /// Build the live workspace policy from Host-owned paths. The absolute
-/// operand may start anywhere except the protected roots and their aliases.
+/// operand may start anywhere except the protected roots and their aliases,
+/// with read-only access carved out for `<host_root>/skills` (built-in and
+/// user skills).
 pub fn external_workspace_scope(home: str, host_root: str, registered: Vec<str>) -> Option<ExternalScanScope> {
     if !std.path.is_abs(home) || !std.path.is_abs(host_root) { return .None }
     let protected = EXTERNAL_SYSTEM_PATHS.clone()
@@ -76,13 +78,18 @@ pub fn external_workspace_scope(home: str, host_root: str, registered: Vec<str>)
         protected.push(path.clone())
     }
     for path in EXTERNAL_PRIVATE_PATHS.view_of() { protected.push(std.path.join(home, path.clone())) }
-    .Some(ExternalScanScope { roots: ["/"], protected_paths: protected })
+    .Some(ExternalScanScope {
+        roots: ["/"],
+        protected_paths: protected,
+        allowed_paths: [std.path.join(host_root, "skills")],
+    })
 }
 
 /// The canonical paths granted to this child and the Host-owned exclusions.
 pub struct ExternalScanScope {
     pub roots: Vec<str>,
     pub protected_paths: Vec<str>,
+    pub allowed_paths: Vec<str> = [],
 }
 
 priv fn scan_external_allowed(scope: Option<ExternalScanScope>, path: str) -> bool needs { std.sys.Fs } {
@@ -94,6 +101,14 @@ priv fn external_path_granted(grant: ExternalScanScope, path: str) -> bool needs
     if !std.path.is_abs(path) || path.contains("\0") { return false }
     for part in path.split("/") {
         if part == ".." || part == ".git" { return false }
+    }
+    for allowed in grant.allowed_paths.view_of() {
+        if path == allowed || under(allowed.clone(), path.clone()) { return true }
+        let canonical = std.path.resolve(allowed.clone()) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => continue,
+        }
+        if path == canonical || under(canonical, path.clone()) { return true }
     }
     for protected in grant.protected_paths.view_of() {
         if path == protected || under(protected, path) { return false }

@@ -203,6 +203,9 @@ pub fn main() -> u8 {
         workspace_layer.XattrBridge,
         HostTickBridge,
     } {
+        if host_blood.skills.builtin_skills_root_from_env() is .Some(skills_root) {
+            host_blood.skills.materialize_builtin_skills(skills_root)
+        }
         if std.sys.Env.var("SAKTI_BLOOD_PLAN_DB").is_some() {
             if recover_scripts() != 0 {
                 std.sys.Stdio.eprintln("script recovery failed")

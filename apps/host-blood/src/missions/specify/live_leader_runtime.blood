@@ -10,7 +10,7 @@ priv const LEADER_TURN_BUILD_SCHEMA: str =
 /// callable read and observation surfaces stay available, without any
 /// Build mutation or takeover authority.
 pub fn completed_leader_tool_names() -> Vec<str> {
-    ["read", "ls", "bash", "workspace.read_text", "workspace.search_text", "read_skill", "skill.read", "skill.list",
+    ["read", "ls", "bash", "workspace.read_text", "workspace.search_text", "read_skill", "skill.read",
      "worker.list", "worker.status", "worker.read", "board.read"]
 }
 
@@ -423,7 +423,7 @@ priv fn leader_turn_capabilities_tx(
     if state != "running" || cancelled != 0u64 { return .Err(.StaleTurn) }
     let .Some(recovery_build) = ll_text(turn_rows, 0, 3) else { return .Err(.StoreUnavailable) }
     let source = ll_source(tx, mission_id.clone(), turn_id.clone())
-    let tools: Vec<str> = ["skill.read", "skill.list"]
+    let tools: Vec<str> = ["skill.read"]
     if !recovery_build.is_empty() {
         return .Err(.RecoveryReadOnly)
     }

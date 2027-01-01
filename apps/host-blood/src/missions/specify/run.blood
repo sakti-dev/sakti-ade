@@ -290,7 +290,7 @@ priv layer SpecifySkillTools(db: str, projects: Vec<str>, owner: DraftToolOwner)
                 let review = Specify.propose(scope, proposal) ?? return refused("proposal_rejected")
                 ok(std.json.encode(review))
             },
-            "read_skill" | "skill.read" | "skill.list" => host_blood.skills.role_skill_tool(
+            "read_skill" | "skill.read" => host_blood.skills.role_skill_tool(
                 call.args_json, host_blood.contracts.ToolkitRole.Specify, projects.clone(),
             ),
             _ => host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call),
@@ -570,7 +570,7 @@ priv layer LeaderTakeoverTools(db: str, projects: Vec<str>): host_blood.toolkits
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         match call.name {
-            "skill.read" | "skill.list" | "read_skill" => host_blood.skills.role_skill_tool(
+            "skill.read" | "read_skill" => host_blood.skills.role_skill_tool(
                 call.args_json, host_blood.contracts.ToolkitRole.Specify, projects.clone(),
             ),
             "provider.list" => host_blood.agents.provider_list_tool(db, call.args_json),
@@ -674,7 +674,7 @@ priv layer CompletedLeaderTools(
                 }
                 ok("{\"paths\":${std.json.encode(value)}}")
             },
-            "read_skill" | "skill.read" | "skill.list" => host_blood.skills.role_skill_tool(
+            "read_skill" | "skill.read" => host_blood.skills.role_skill_tool(
                 call.args_json, host_blood.contracts.ToolkitRole.Specify, projects.clone(),
             ),
             "codedb.context" | "codedb.explain" | "codedb.callpath"
@@ -1098,7 +1098,7 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
                 let _ = projects.push(grant.project_id.clone())
             }
             let required = host_blood.skills.required_prompt(config.db, .Specify, projects.clone()) ?? return .Failed { code: "required_skill_unavailable" }
-            let tools: Vec<str> = ["read", "ls", "workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill", "skill.read", "skill.list",
+            let tools: Vec<str> = ["read", "ls", "workspace.read_text", "workspace.search_text", "workspace.write_text", "specify.propose", "read_skill", "skill.read",
                  "workspace.edit_text", "workspace.apply_patch", "write", "edit", "bash", "subagent.run", "provider.list", "worker.list", "worker.status", "worker.read"]
             if turn.revision > 0u64 { tools.push("specify.submit") }
             if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {
@@ -1169,7 +1169,7 @@ priv fn run_leader_job(
         for name in ["subagent.run", "read", "ls", "write", "edit", "bash",
                      "workspace.read_text", "workspace.search_text",
                      "workspace.write_text", "workspace.edit_text", "workspace.apply_patch",
-                     "skill.read", "skill.list", "read_skill", "provider.list", "script.manage"] {
+                     "skill.read", "read_skill", "provider.list", "script.manage"] {
             if !tools.contains(name.clone()) { tools.push(name.clone()) }
         }
         if host_blood.toolkits.workspace.web_fetch_helper_from_env().is_some() {

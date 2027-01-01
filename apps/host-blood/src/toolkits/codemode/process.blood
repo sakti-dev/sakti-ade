@@ -111,10 +111,17 @@ priv fn send_frame(mut child: std.sys.IoChild, frame: str) fails { RuntimeError 
 }
 
 priv const OBSERVED_PREVIEW_BYTES: u64 = 4096u64
+priv const OBSERVED_ARGS_BYTES: u64 = 65536u64
 
 priv fn cm_preview(text: str) -> str {
     if text.len() <= OBSERVED_PREVIEW_BYTES { return text.clone() }
     let end = text.floor_char_boundary(OBSERVED_PREVIEW_BYTES)
+    text[0u64..end].clone()
+}
+
+priv fn cm_args_preview(text: str) -> str {
+    if text.len() <= OBSERVED_ARGS_BYTES { return text.clone() }
+    let end = text.floor_char_boundary(OBSERVED_ARGS_BYTES)
     text[0u64..end].clone()
 }
 
@@ -312,7 +319,7 @@ priv fn invoke_granted(catalog: Catalog, scope: host_blood.contracts.RunScope, r
         let call_ms = (std.sys.Clock.now() - call_start_ns) / 1_000_000u64
         host_blood.agents.runtime.CodeModeObserver.on_tool_call(
             target.name,
-            cm_preview(target.arguments_json),
+            cm_args_preview(target.arguments_json),
             out.ok,
             cm_error_kind(out.clone()),
             cm_preview(out.result_json.clone()),
@@ -325,7 +332,7 @@ priv fn invoke_granted(catalog: Catalog, scope: host_blood.contracts.RunScope, r
     let call_ms = (std.sys.Clock.now() - call_start_ns) / 1_000_000u64
     host_blood.agents.runtime.CodeModeObserver.on_tool_call(
         call.name,
-        cm_preview(call.args_json),
+        cm_args_preview(call.args_json),
         out.ok,
         cm_error_kind(out.clone()),
         cm_preview(out.result_json.clone()),

@@ -8,27 +8,17 @@ pub const READ_SKILL_MAX_NAME: u64 = 256
 pub const READ_SKILL_MAX_PATH: u64 = 512
 pub const READ_SKILL_DEFAULT_PATH: str = "SKILL.md"
 
-/// The canonical `read_skill` request forms: browse a page, read SKILL.md by
-/// name, or read one validated relative supporting file by name.
+/// The canonical `skill.read` / `read_skill` request form (OpenCode-style):
+/// load a skill's `SKILL.md` by `name` only. Supporting files listed in
+/// `<skill_files>` are read with the normal `read` tool using their real paths.
 pub enum ReadSkillRequest {
-    List(u64),
-    Read { name: str, path: str },
+    Read { name: str },
 }
 
 @derive(std.Json)
 pub struct SkillListEntry {
     pub name: str,
     pub description: str,
-}
-
-@derive(std.Json)
-pub struct SkillListReply {
-    pub skills: Vec<SkillListEntry>,
-    pub next_offset: Option<u64>,
-}
-
-pub fn read_skill_list_offset(offset: u64) -> u64 {
-    std.num.min(offset, READ_SKILL_MAX_OFFSET)
 }
 
 /// Match the Rust `bounded` text check for model-supplied names and paths.
@@ -46,31 +36,19 @@ pub fn read_skill_valid_path(path: str) -> bool {
     read_skill_bounded_text(path, READ_SKILL_MAX_PATH) && valid_relative_path(path)
 }
 
-/// Parse the canonical Rust `read_skill` object shape strictly:
-/// `{}`, `{offset}`, `{name}`, or `{name, path}`. Unknown, mixed, null, or
-/// mistyped fields are refused instead of silently falling back to a listing.
+/// Parse the canonical `skill.read` object shape strictly: `{name}` only.
+/// Listing (`{}`, `{offset}`), `path`, unknown, null, or mistyped fields are refused.
 pub fn read_skill_request(args_json: str) -> Option<ReadSkillRequest> {
     let c: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(args_json))
     if host_blood.util.json_kind(c) != .Some(.Object) { return .None }
     let name: Option<str> = .None
-    let path: Option<str> = .None
-    let has_offset: bool = false
-    let offset: u64 = 0u64
     let fields: u64 = 0u64
     let it: std.json.Cursor = c
     loop {
         match host_blood.util.json_next_field(mut it) {
             .Some(field) => {
                 fields += 1u64
-                if field.key_eq("offset") {
-                    if has_offset { return .None }
-                    if host_blood.util.json_kind(field.value) != .Some(.Number) { return .None }
-                    let parsed = field.value.as_u64() catch {
-                        std.json.Bad { .. } => return .None,
-                    }
-                    has_offset = true
-                    offset = parsed
-                } else if field.key_eq("name") {
+                if field.key_eq("name") {
                     if name is .Some(_) { return .None }
                     if host_blood.util.json_kind(field.value) != .Some(.Str) { return .None }
                     let value = field.value.as_str() catch {
@@ -78,14 +56,6 @@ pub fn read_skill_request(args_json: str) -> Option<ReadSkillRequest> {
                     }
                     if !read_skill_bounded_text(value, READ_SKILL_MAX_NAME) { return .None }
                     name = .Some(value)
-                } else if field.key_eq("path") {
-                    if path is .Some(_) { return .None }
-                    if host_blood.util.json_kind(field.value) != .Some(.Str) { return .None }
-                    let value = field.value.as_str() catch {
-                        std.json.Bad { .. } => return .None,
-                    }
-                    if !read_skill_bounded_text(value, READ_SKILL_MAX_PATH) { return .None }
-                    path = .Some(value)
                 } else {
                     return .None
                 }
@@ -93,39 +63,7 @@ pub fn read_skill_request(args_json: str) -> Option<ReadSkillRequest> {
             .None => break,
         }
     }
-    if fields == 0u64 { return .Some(.List(0u64)) }
-    if has_offset {
-        if fields != 1u64 || path is .Some(_) { return .None }
-        return .Some(.List(read_skill_list_offset(offset)))
-    }
+    if fields != 1u64 { return .None }
     let .Some(skill_name) = name else { return .None }
-    match path {
-        .Some(file_path) => {
-            if fields != 2u64 { return .None }
-            .Some(ReadSkillRequest.Read { name: skill_name, path: file_path })
-        },
-        .None => {
-            if fields != 1u64 { return .None }
-            .Some(ReadSkillRequest.Read { name: skill_name, path: READ_SKILL_DEFAULT_PATH.clone() })
-        },
-    }
-}
-
-/// Apply the Rust page size and byte cap to already ordered, unique entries.
-pub fn read_skill_page(entries: Vec<SkillListEntry>, offset: u64) -> SkillListReply {
-    let start = read_skill_list_offset(offset)
-    let total = entries.len()
-    let skills: Vec<SkillListEntry> = []
-    let bytes: u64 = 0u64
-    for index in start..total {
-        if skills.len() >= READ_SKILL_PAGE_SIZE { break }
-        let entry = entries[index].clone()
-        let line = std.json.encode(entry.clone())
-        if bytes + line.len() + 1u64 > READ_SKILL_PAGE_BYTES { break }
-        bytes = bytes + line.len() + 1u64
-        skills.push(entry)
-    }
-    let next = start + skills.len()
-    let next_offset: Option<u64> = if next < total { .Some(next) } else { .None }
-    SkillListReply { skills: skills, next_offset: next_offset }
+    .Some(ReadSkillRequest.Read { name: skill_name })
 }

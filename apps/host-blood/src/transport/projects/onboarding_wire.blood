@@ -755,7 +755,7 @@ priv fn managed_prepare(id: str, configured: Option<host_blood.contracts.Selecti
 priv fn onboarding_tools() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let tools: Vec<str> = [
         "onboarding.ready", "onboarding.main_status", "onboarding.commit_existing_changes",
-        "read_skill", "skill.read", "skill.list",
+        "read_skill", "skill.read",
         "provider.list", "subagent.run", "bash",
     ]
     for name in host_blood.projects.onboarding.onboarding_workspace_tools() {

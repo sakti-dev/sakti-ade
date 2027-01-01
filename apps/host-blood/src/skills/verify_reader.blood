@@ -2,22 +2,16 @@ namespace host_blood.skills
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct VerifySkillListArgs {
-    pub offset: Option<u64> = .None,
-}
-
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
 priv struct VerifySkillReadArgs {
     pub name: str,
-    pub path: Option<str> = .None,
 }
 
-/// Successful `skill.read` reply, matching the Rust Verify shape.
+/// Successful `skill.read` reply (OpenCode-style `<skill_content>` wrapper
+/// with real absolute paths in `<skill_files>`).
 @derive(std.Json)
 pub struct VerifySkillRead {
     pub name: str,
-    pub path: str,
+    pub directory: str,
     pub content: str,
 }
 
@@ -43,29 +37,18 @@ pub const VERIFY_SKILL_FILE_BYTES: u64 = 12 * 1024
 priv const VR_LOCK_BYTES: u64 = 4 * 1024 * 1024
 priv const VR_DIRECTORY_ENTRIES: u64 = 2048
 
-/// Verify separates canonical read and list and accepts null optional fields.
+/// Verify accepts `skill.read` with `{name}` only (supporting files use `read`).
 pub fn verify_skill_request(tool: str, args_json: str) -> Option<ReadSkillRequest> {
     match tool {
-        "skill.list" => {
-            let input = std.json.decode<VerifySkillListArgs>(args_json) ?? return .None
-            .Some(.List(read_skill_list_offset(input.offset ?? 0u64)))
-        },
         "skill.read" => {
             let input = std.json.decode<VerifySkillReadArgs>(args_json) ?? return .None
-            let path = input.path ?? READ_SKILL_DEFAULT_PATH.clone()
-            if !read_skill_bounded_text(input.name, READ_SKILL_MAX_NAME)
-                || !read_skill_bounded_text(path, READ_SKILL_MAX_PATH) {
+            if !read_skill_bounded_text(input.name, READ_SKILL_MAX_NAME) {
                 return .None
             }
-            .Some(.Read { name: input.name.clone(), path: path })
+            .Some(.Read { name: input.name.clone() })
         },
         _ => .None,
     }
-}
-
-/// Rust Verify exposes the enabled skill inventory as a paged name catalog.
-pub fn verify_skill_list_page(entries: Vec<SkillListEntry>, offset: u64) -> SkillListReply {
-    read_skill_page(entries, read_skill_list_offset(offset))
 }
 
 priv fn vr_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
@@ -103,49 +86,31 @@ priv fn absolute_skill_env(name: str) -> Option<str> needs { std.sys.Env } {
     .Some(value)
 }
 
-/// The Verify `skill.read` and `skill.list` tools over the live enabled
-/// catalog, porting Rust `codemode_skill` and `codemode_skill_list`.
+/// The Verify `skill.read` tool over the live enabled catalog (`{name}` only;
+/// supporting files are listed as real paths in `<skill_files>` for `read`).
 ///
 /// The catalog holds enabled Registry skills, adopted or legacy
 /// `managed_skills` rows with files under `<root>/skills/<id>`, and enabled
 /// imported skills under `roots`. `root` is the Host data directory holding
-/// `host.sqlite3`. Malformed arguments are refused; unknown names and missing
-/// files are domain errors inside a successful reply, as in Rust.
+/// `host.sqlite3`.
 pub fn verify_skill_tool(
     tool: str, args_json: str, root: str, roots: Vec<str>,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock,
 } {
-    if tool != "skill.read" && tool != "skill.list" { return vr_refused("unknown_tool") }
+    if tool != "skill.read" { return vr_refused("unknown_tool") }
     let request = verify_skill_request(tool, args_json) ?? return vr_refused("invalid_request")
     match request {
-        .List(offset) => vr_list(root, roots, offset),
-        .Read { name, path } => vr_read(root, roots, name, path),
+        .Read { name } => vr_read(root, roots, name),
     }
-}
-
-priv fn vr_list(root: str, roots: Vec<str>, offset: u64) -> host_blood.toolkits.codemode.ToolReply needs {
-    Registry, SkillFs, std.sys.Fs, std.sys.Clock,
-} {
-    // Rust answers an unavailable or empty catalog with an empty page; merge
-    // built-in Verify skills so `codedb` is always discoverable.
-    let entries: Vec<SkillListEntry> = []
-    if vr_catalog(root, roots) is .Some(catalog) {
-        for entry in catalog.view_of() {
-            entries.push(SkillListEntry { name: entry.name.clone(), description: entry.description.clone() })
-        }
-    }
-    let merged = merge_builtin_skill_entries(entries, .Verify)
-    let reply = std.json.encode(verify_skill_list_page(merged, offset))
-    if reply.len() > READ_SKILL_REPLY_BYTES { return vr_refused("skill_catalog_unavailable") }
-    vr_result(reply)
 }
 
 priv fn vr_read(
-    root: str, roots: Vec<str>, name: str, path: str,
+    root: str, roots: Vec<str>, name: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock,
 } {
+    let skills_root = builtin_skills_root(root.clone())
     let catalog_opt = vr_catalog(root.clone(), roots.clone())
     let found: Option<VerifySkillEntry> = .None
     if catalog_opt.clone() is .Some(catalog) {
@@ -154,9 +119,9 @@ priv fn vr_read(
         }
     }
     let .Some(entry) = found else {
-        if builtin_skill_read(name.clone(), path.clone(), .Verify) is .Some((_, content)) {
+        if builtin_skill_load(name.clone(), .Verify, .Some(skills_root)) is .Some((_, base_dir, content)) {
             let reply = std.json.encode(VerifySkillRead {
-                name: name.clone(), path: path.clone(), content: content,
+                name: name.clone(), directory: base_dir, content: content,
             })
             if reply.len() > READ_SKILL_REPLY_BYTES { return vr_refused("skill_unavailable") }
             return vr_result(reply)
@@ -168,14 +133,25 @@ priv fn vr_read(
     if vr_enabled(root.clone(), entry.clone()) != .Some(true) {
         return vr_domain_error("skill_unavailable")
     }
-    let content = vr_content(root.clone(), entry.clone(), path.clone())
+    let content = vr_content(root.clone(), entry.clone(), READ_SKILL_DEFAULT_PATH.clone())
     if vr_enabled(root.clone(), entry.clone()) != .Some(true) {
         return vr_domain_error("skill_unavailable")
     }
     match content {
-        .Some(content) => {
+        .Some(raw) => {
+            let base_dir = if entry.directory.is_empty() {
+                std.path.join(skills_root, name.clone())
+            } else {
+                entry.directory.clone()
+            }
+            let files = if entry.directory.is_empty() {
+                []
+            } else {
+                scan_skill_files(entry.directory.clone(), 10u64)
+            }
+            let wrapped = format_skill_content(name.clone(), base_dir.clone(), raw, files)
             let reply = std.json.encode(VerifySkillRead {
-                name: name.clone(), path: path.clone(), content: content,
+                name: name.clone(), directory: base_dir, content: wrapped,
             })
             if reply.len() > READ_SKILL_REPLY_BYTES { return vr_refused("skill_unavailable") }
             vr_result(reply)

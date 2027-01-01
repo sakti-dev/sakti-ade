@@ -1,18 +1,28 @@
 namespace host_blood.skills
 
+/// One supporting file bundled inside a built-in skill.
+pub struct BuiltinSkillFile {
+    pub rel_path: str,
+    pub content: str,
+}
+
 /// Built-in skills shipped inside the Blood Host binary. Markdown source files
 /// live under `apps/host-blood/src/skills/builtins/` and are synced into
 /// `builtin_generated.blood` by `sync_builtins.py` (no FFI `needs` propagation,
-/// standalone binary). User/Project skills with the same `name` take precedence.
+/// standalone binary). On startup they are materialized to `~/.sakti/skills/`
+/// so supporting files are readable at real disk paths via `read` (no `skill://`).
+/// User/Project skills with the same `name` take precedence.
 pub struct BuiltinSkill {
     pub name: str,
     pub description: str,
     pub skill_id: str,
     pub roles: Vec<host_blood.contracts.ToolkitRole>,
     pub markdown: str,
+    pub files: Vec<BuiltinSkillFile>,
 }
 
 pub const BUILTIN_SPECIFY_MODES_PATH: str = "references/orchestration-modes.md"
+priv const BUILTIN_MANIFEST_FILE: str = ".sakti-builtin-manifest"
 
 pub fn builtin_skills() -> Vec<BuiltinSkill> {
     [
@@ -22,6 +32,7 @@ pub fn builtin_skills() -> Vec<BuiltinSkill> {
             skill_id: BUILTIN_CODEDB_ID.clone(),
             roles: [.Plan, .Specify, .Worker, .Verify],
             markdown: BUILTIN_CODEDB_MARKDOWN.clone(),
+            files: [],
         },
         BuiltinSkill {
             name: BUILTIN_SPECIFY_NAME.clone(),
@@ -29,8 +40,231 @@ pub fn builtin_skills() -> Vec<BuiltinSkill> {
             skill_id: BUILTIN_SPECIFY_ID.clone(),
             roles: [.Specify],
             markdown: BUILTIN_SPECIFY_MARKDOWN.clone(),
+            files: [
+                BuiltinSkillFile {
+                    rel_path: BUILTIN_SPECIFY_MODES_PATH.clone(),
+                    content: BUILTIN_SPECIFY_MODES_MARKDOWN.clone(),
+                },
+            ],
         },
     ]
+}
+
+/// Canonical built-in skills root: `<data_root>/skills` (i.e. `~/.sakti/skills`).
+pub fn builtin_skills_root(data_root: str) -> str {
+    std.path.join(data_root, "skills")
+}
+
+/// Resolve `~/.sakti/skills` (or `$SAKTI_HOME/skills` when set and absolute).
+pub fn builtin_skills_root_from_env() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("SAKTI_HOME") is .Some(sh) {
+        if std.path.is_abs(sh.clone()) {
+            return .Some(builtin_skills_root(sh))
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? return .None
+    if !std.path.is_abs(home.clone()) { return .None }
+    .Some(builtin_skills_root(std.path.join(home, ".sakti")))
+}
+
+@overflow(wrap)
+priv fn builtin_fnv1a_u64(text: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    for b in std.bytes.of_str(text).view_of() {
+        h = (h ^ b.to_u64()) * prime
+    }
+    h
+}
+
+priv fn builtin_hash_str(text: str) -> str {
+    let out = ""
+    std.text.push_u64(mut out, builtin_fnv1a_u64(text))
+    out
+}
+
+priv fn parse_builtin_manifest(text: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for line in text.lines().view_of() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let idx = trimmed.find("=") catch { NotFound => continue }
+        let k = trimmed[0u64..idx].trim()
+        let v = trimmed[(idx + 1u64)..trimmed.len()].trim()
+        if !k.is_empty() && !v.is_empty() {
+            m.insert(k, v)
+        }
+    }
+    m
+}
+
+priv fn write_builtin_file_if_owned(
+    skill_dir: str,
+    rel_path: str,
+    content: str,
+    manifest: Map<str, str>,
+    mut next_lines: Vec<str>,
+) needs { std.sys.Fs } {
+    let full = std.path.join(skill_dir, rel_path.clone())
+    let want_hash = builtin_hash_str(content.clone())
+    let existing: Option<str> = (try std.sys.Fs.read_text(full.clone())).ok()
+    match existing {
+        .None => {
+            let parent = std.path.parent(full.clone()) catch { NotFound => "" }
+            if !parent.is_empty() {
+                let _ = try std.sys.Fs.make_dir_all(parent)
+            }
+            let _ = try std.sys.write_text(full, content)
+            next_lines.push("${rel_path}=${want_hash}")
+        },
+        .Some(disk) => {
+            let disk_hash = builtin_hash_str(disk)
+            if disk_hash == want_hash {
+                next_lines.push("${rel_path}=${want_hash}")
+            } else if manifest.lookup(rel_path.clone()) is .Some(prev_hash) && prev_hash == disk_hash {
+                // Disk file still matches our previous release; safe to upgrade.
+                let _ = try std.sys.write_text(full, content)
+                next_lines.push("${rel_path}=${want_hash}")
+            } else {
+                // User modified this file; preserve it and remember the previous hash.
+                let kept = manifest.lookup(rel_path.clone()).unwrap_or(disk_hash)
+                next_lines.push("${rel_path}=${kept}")
+            }
+        },
+    }
+}
+
+/// Materialize all built-in skills to real files under `skills_root`
+/// (e.g. `~/.sakti/skills/<name>/SKILL.md` and `references/...`).
+/// Preserves user-owned skill directories (existing `SKILL.md` without a
+/// `.sakti-builtin-manifest`) and user-edited files within built-in dirs.
+pub fn materialize_builtin_skills(skills_root: str) needs { std.sys.Fs } {
+    if !std.path.is_abs(skills_root.clone()) { return }
+    let _ = try std.sys.Fs.make_dir_all(skills_root.clone())
+    for skill in builtin_skills().view_of() {
+        let skill_dir = std.path.join(skills_root.clone(), skill.name.clone())
+        let manifest_path = std.path.join(skill_dir.clone(), BUILTIN_MANIFEST_FILE)
+        let skill_md_path = std.path.join(skill_dir.clone(), READ_SKILL_DEFAULT_PATH)
+        let manifest_text: Option<str> = (try std.sys.Fs.read_text(manifest_path.clone())).ok()
+        if manifest_text.is_none() && (std.sys.Fs.exists(skill_md_path) ?? false) {
+            // User already owns ~/.sakti/skills/<name>/; do not touch it.
+            continue
+        }
+        let manifest = match manifest_text {
+            .Some(text) => parse_builtin_manifest(text),
+            .None => Map.new<str, str>(),
+        }
+        let _ = try std.sys.Fs.make_dir_all(skill_dir.clone())
+        let next_lines: Vec<str> = []
+        write_builtin_file_if_owned(
+            skill_dir.clone(), READ_SKILL_DEFAULT_PATH.clone(), skill.markdown.clone(), manifest.clone(), mut next_lines,
+        )
+        for f in skill.files.view_of() {
+            write_builtin_file_if_owned(
+                skill_dir.clone(), f.rel_path.clone(), f.content.clone(), manifest.clone(), mut next_lines,
+            )
+        }
+        next_lines.sort()
+        let encoded = std.text.join(next_lines, "\n")
+        encoded.push("\n")
+        let _ = try std.sys.write_text(manifest_path, encoded)
+    }
+}
+
+/// Remove leading YAML frontmatter (`--- ... ---`) from a `SKILL.md` document.
+pub fn strip_skill_frontmatter(markdown: str) -> str {
+    if !markdown.starts_with("---") { return markdown.trim() }
+    let lines = markdown.lines()
+    if lines.len() < 3u64 || lines[0u64].trim() != "---" { return markdown.trim() }
+    let end_idx: Option<u64> = .None
+    for i in 1u64..lines.len() {
+        if lines[i].trim() == "---" {
+            end_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(close) = end_idx else { return markdown.trim() }
+    let rest: Vec<str> = []
+    for i in (close + 1u64)..lines.len() {
+        rest.push(lines[i].clone())
+    }
+    std.text.join(rest, "\n").trim()
+}
+
+priv fn scan_skill_files_rec(
+    dir: str,
+    depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 4u64 || out.len() >= 64u64 { return }
+    let entries = (try std.sys.Fs.list(dir.clone())).ok() ?? return
+    for entry in entries.view_of() {
+        let ename = entry.name.clone()
+        if ename.starts_with(".") || ename == ".git" { continue }
+        let full = std.path.join(dir.clone(), ename.clone())
+        match entry.kind {
+            .Dir => scan_skill_files_rec(full, depth + 1u64, mut out),
+            .File => {
+                if depth == 0u64 && ename == READ_SKILL_DEFAULT_PATH { continue }
+                out.push(full)
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Collect up to `limit` sorted real absolute paths of supporting files inside
+/// `skill_dir` (excluding `SKILL.md` and dotfiles), mirroring OpenCode.
+pub fn scan_skill_files(skill_dir: str, limit: u64 = 10u64) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    scan_skill_files_rec(skill_dir, 0u64, mut found)
+    found.sort()
+    let capped: Vec<str> = []
+    for p in found.view_of() {
+        if capped.len() >= limit { break }
+        capped.push(p.clone())
+    }
+    capped
+}
+
+/// Format a loaded `SKILL.md` matching OpenCode's `<skill_content>` wrapper,
+/// pointing supporting files to real absolute disk paths (no `skill://` URIs).
+pub fn format_skill_content(
+    name: str,
+    base_dir: str,
+    markdown: str,
+    files: Vec<str>,
+) -> str {
+    let body = strip_skill_frontmatter(markdown)
+    let lines: Vec<str> = [
+        "<skill_content name=\"${name}\">",
+        "# Skill: ${name}",
+        "",
+        body,
+        "",
+        "Base directory for this skill: ${base_dir}",
+        "Relative paths in this skill (e.g., scripts/, references/) are relative to this base directory.",
+        "Note: file list is sampled.",
+        "",
+        "<skill_files>",
+    ]
+    for f in files.view_of() {
+        lines.push("<file>${f}</file>")
+    }
+    lines.push("</skill_files>")
+    lines.push("</skill_content>")
+    std.text.join(lines, "\n")
+}
+
+/// Absolute paths for a built-in skill's supporting files under `skills_root`.
+pub fn builtin_skill_file_paths(skill: BuiltinSkill, skills_root: str) -> Vec<str> {
+    let base = std.path.join(skills_root, skill.name.clone())
+    let out: Vec<str> = []
+    for f in skill.files.view_of() {
+        out.push(std.path.join(base.clone(), f.rel_path.clone()))
+    }
+    out.sort()
+    out
 }
 
 pub fn builtin_skill_entries(role: host_blood.contracts.ToolkitRole) -> Vec<SkillListEntry> {
@@ -71,7 +305,40 @@ pub fn merge_builtin_skill_entries(
     out
 }
 
-/// Read one built-in skill file for `role`, returning `(skill_id, content)`.
+/// Load a built-in skill's `SKILL.md` for `role`, returning
+/// `(skill_id, base_dir, formatted_skill_content)`.
+pub fn builtin_skill_load(
+    name: str,
+    role: host_blood.contracts.ToolkitRole,
+    skills_root: Option<str>,
+) -> Option<(str, str, str)> {
+    for skill in builtin_skills().view_of() {
+        if skill.name != name || !skill.roles.contains(role) {
+            continue
+        }
+        let base_dir = match skills_root.clone() {
+            .Some(root) => std.path.join(root, skill.name.clone()),
+            .None => skill.name.clone(),
+        }
+        let files = match skills_root {
+            .Some(root) => builtin_skill_file_paths(skill.clone(), root),
+            .None => {
+                let rels: Vec<str> = []
+                for f in skill.files.view_of() {
+                    rels.push(f.rel_path.clone())
+                }
+                rels.sort()
+                rels
+            },
+        }
+        let content = format_skill_content(skill.name.clone(), base_dir.clone(), skill.markdown.clone(), files)
+        return .Some((skill.skill_id.clone(), base_dir, content))
+    }
+    .None
+}
+
+/// Read one built-in skill's `SKILL.md` (or supporting file) for `role`,
+/// returning `(skill_id, content)`.
 pub fn builtin_skill_read(
     name: str,
     path: str,
@@ -84,8 +351,10 @@ pub fn builtin_skill_read(
         if path == READ_SKILL_DEFAULT_PATH {
             return .Some((skill.skill_id.clone(), skill.markdown.clone()))
         }
-        if skill.name == BUILTIN_SPECIFY_NAME && path == BUILTIN_SPECIFY_MODES_PATH {
-            return .Some((skill.skill_id.clone(), BUILTIN_SPECIFY_MODES_MARKDOWN.clone()))
+        for f in skill.files.view_of() {
+            if f.rel_path == path {
+                return .Some((skill.skill_id.clone(), f.content.clone()))
+            }
         }
         return .None
     }
@@ -98,8 +367,8 @@ pub fn render_builtin_skills_block(role: host_blood.contracts.ToolkitRole) -> st
     if entries.is_empty() { return "" }
     let lines: Vec<str> = []
     for entry in entries.view_of() {
-        lines.push("- `${entry.name}`: ${entry.description}")
+        lines.push("  <skill>\n    <name>${entry.name}</name>\n    <description>${entry.description}</description>\n  </skill>")
     }
     lines.sort()
-    "Available skills (load a relevant skill with `skill.read({ name })` before acting when its description matches the task):\n<available_skills>\n${std.text.join(lines, "\n")}\n</available_skills>"
+    "Skills provide specialized instructions and workflows for specific tasks.\nUse `skill.read({ name })` to load a skill when a task matches its description, then read any supporting files listed in `<skill_files>` using `read({ path })`.\n<available_skills>\n${std.text.join(lines, "\n")}\n</available_skills>"
 }
