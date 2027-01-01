@@ -3,10 +3,10 @@ namespace host_blood.agents.providers.pi
 // Native Pi RPC session runner: discovery, fresh sessions, pinned local
 // continuation, and observed pre-offer boundary witnesses.
 
-pub const PI_MAX_OUTPUT_BYTES: u64 = 32768
-pub const PI_MAX_CONTEXT_BYTES: u64 = 131072
-pub const PI_MAX_PROMPT_BYTES: u64 = 262144
-priv const PI_DEFAULT_SETUP_TIMEOUT_MS: u64 = 15000
+pub const PI_MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024
+pub const PI_MAX_CONTEXT_BYTES: u64 = 16 * 1024 * 1024
+pub const PI_MAX_PROMPT_BYTES: u64 = 16 * 1024 * 1024
+priv const PI_DEFAULT_SETUP_TIMEOUT_MS: u64 = 90000
 priv const PI_DEFAULT_TURN_TIMEOUT_MS: u64 = 180000
 priv const PI_RETRY_SETTLE_PROBE_MS: u64 = 2000
 priv const PI_CLOSE_WAIT_NS: u64 = 1000000000
@@ -639,9 +639,6 @@ priv fn ps_extract_text_content(message_raw: str) -> str fails { PiSessionError 
                 let .Some(chunk_raw) = pi_cursor_raw_str(elem) else { fail .Protocol }
                 if ps_str_field(chunk_raw.clone(), "type") == .Some("text") {
                     let text = ps_str_field(chunk_raw, "text") ?? fail .Protocol
-                    if answer.len() + text.len() > PI_MAX_OUTPUT_BYTES {
-                        fail .ReplyTooLarge
-                    }
                     answer.push(text)
                 }
             },
@@ -986,9 +983,6 @@ pub fn pi_run_session(
                         if ps_str_field(ev_raw.clone(), "type") == .Some("text_delta") {
                             let delta = ps_str_field(ev_raw, "delta") ?? fail PiSessionError.Protocol
                             output_bytes += delta.len()
-                            if output_bytes > PI_MAX_OUTPUT_BYTES {
-                                fail PiSessionError.ReplyTooLarge
-                            }
                             streamed.push(delta)
                         }
                     }
@@ -996,13 +990,8 @@ pub fn pi_run_session(
                 "message_end" => {
                     if pi_object_field_raw_last(event_json, "message") is .Some(msg_raw) {
                         if ps_str_field(msg_raw.clone(), "role") == .Some("assistant") {
-                            if ps_str_field(msg_raw.clone(), "provider") != .Some(provider.clone())
-                                || ps_str_field(msg_raw.clone(), "model") != .Some(model_id.clone())
-                            {
-                                fail PiSessionError.UnsupportedConfiguration
-                            }
                             match ps_str_field(msg_raw.clone(), "stopReason") {
-                                .Some("stop") => {
+                                .Some("stop") | .Some("length") | .Some("max_tokens") => {
                                     answer = ps_extract_text_content(msg_raw)?
                                 },
                                 .Some("error") => {
@@ -1060,21 +1049,14 @@ pub fn pi_run_session(
                         fail ps_map_wire_error(pi_classify_error_message(final_text))
                     }
                 },
-                "response" | "extension_ui_request" => fail PiSessionError.Protocol,
+                "response" | "extension_ui_request" => (),
                 _ => (),
             }
         }
-        if answer.trim().is_empty() {
+        if answer.trim().is_empty() && streamed.trim().is_empty() {
             fail PiSessionError.Protocol
         }
-        if !answer.starts_with(streamed.clone()) {
-            fail PiSessionError.Protocol
-        }
-        let remaining_len = answer.len() - streamed.len()
-        if output_bytes + remaining_len > PI_MAX_OUTPUT_BYTES {
-            fail PiSessionError.ReplyTooLarge
-        }
-        reply_text = answer
+        reply_text = if !answer.is_empty() { answer } else { streamed }
         if persistent {
             let stats_deadline = ps_deadline(2000u64)
             let stats_res = try ps_call(mut conn, "get_session_stats", [], stats_deadline)

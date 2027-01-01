@@ -956,7 +956,7 @@ priv fn run_agent(path: str, job: QueuedJob, turn: TurnRecord, binding: str, con
     let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.contracts.ToolkitRole.Specify)
     let grant = host_blood.contracts.TurnGrant {
         scope, tools: tools.clone(),
-        timeout_ms: 30_000u64,
+        timeout_ms: 900_000u64,
         shell_allowed: shell_allowed,
     }
     let text = compose_specify_prompt(turn.text.clone(), required, context.clone())
@@ -993,8 +993,8 @@ priv fn run_agent(path: str, job: QueuedJob, turn: TurnRecord, binding: str, con
         grant: .Some(grant.clone()),
         binding: binding.clone(),
         policy: host_blood.agents.runtime.LoopPolicy {
-            timeout: host_blood.agents.runtime.TimeoutMode.TotalMs(30_000u64),
-            reset_ledger_deadline_per_call: false,
+            timeout: host_blood.agents.runtime.TimeoutMode.IdleMs(900_000u64),
+            reset_ledger_deadline_per_call: true,
             max_frames: .None,
             reply_limit: .None,
             codemode_policy: host_blood.agents.runtime.CodeModePolicy.Fail { code: "harness_failed".clone() },
@@ -1015,13 +1015,7 @@ priv fn run_agent(path: str, job: QueuedJob, turn: TurnRecord, binding: str, con
         .Stale { .. } => .Cancelled,
         .TimedOut { .. } => .Failed { code: "harness_timeout".clone() },
         .Unavailable { .. } => .Failed { code: "harness_failed".clone() },
-        .Failed { code, .. } => {
-            if code == "store_unavailable" {
-                .Failed { code: "store_unavailable".clone() }
-            } else {
-                .Failed { code: "harness_failed".clone() }
-            }
-        },
+        .Failed { code, .. } => .Failed { code: code.clone() },
     }
 }
 

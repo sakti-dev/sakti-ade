@@ -472,7 +472,7 @@ test "single verify codedb: tool turn grants only Verify role tools under the Ho
     assert body.contains("verify.diff")
     assert body.contains("verify.submit_verdict")
     assert body.contains("timeout_ms")
-    assert body.contains("30000")
+    assert body.contains("60000")
     assert !body.contains("workspace.write_text")
     assert !body.contains("manage_script")
     assert body.contains("bash")
@@ -536,7 +536,7 @@ test "single verify codedb: tool turn preserves reply limits and closes on every
         host_blood.toolkits.codemode.NoCancellation,
     } {
         let verdict = review_turn_tools(input, sr_scope(SR_BUILD.clone()), true, state)
-        assert sr_blocked(verdict) == "reply_too_large"
+        assert sr_blocked(verdict) == "invalid_response"
     }
     assert sr_closes(oversized) == 1u64
     let broken = sr_turn([.Fail])

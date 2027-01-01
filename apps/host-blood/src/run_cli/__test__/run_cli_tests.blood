@@ -382,3 +382,71 @@ test "real_skill_tool_reply_for_role returns OpenCode skill_content with real pa
         assert path_refused.result_json.contains("invalid_request")
     }
 }
+
+test "resolve_tool_mock_with_counts expires one-shot rejection mock and non-shadowing skill override works" {
+    let mocks: Vec<host_blood.run_cli.RunToolMock> = [
+        host_blood.run_cli.RunToolMock {
+            tool_name: "specify.propose",
+            ok: true,
+            result_json: "{\"revision\":1}",
+            match_args_contains: "deliverables",
+            max_calls: 0u64,
+        },
+        host_blood.run_cli.RunToolMock {
+            tool_name: "specify.propose",
+            ok: false,
+            result_json: "{\"error\":\"deliverables_required\"}",
+            match_args_contains: "",
+            max_calls: 1u64,
+        },
+    ]
+    let counts: Vec<u64> = []
+    let first = host_blood.run_cli.resolve_tool_mock_with_counts(
+        mocks.clone(), mut counts, "specify.propose", "{\"deliverables\":[{\"id\":\"d1\"}]}",
+    )
+    assert !first.ok && first.result_json.contains("deliverables_required")
+    let second = host_blood.run_cli.resolve_tool_mock_with_counts(
+        mocks.clone(), mut counts, "specify.propose", "{\"deliverables\":[{\"id\":\"d1\"}]}",
+    )
+    assert second.ok && second.result_json.contains("revision")
+
+    let skill_mocks: Vec<host_blood.run_cli.RunToolMock> = [
+        host_blood.run_cli.RunToolMock {
+            tool_name: "skill.read",
+            ok: true,
+            result_json: "{\"name\":\"custom-v2\"}",
+            match_args_contains: "custom-v2",
+            max_calls: 0u64,
+        },
+    ]
+    assert host_blood.run_cli.resolve_skill_mock_override(skill_mocks.view_of(), "skill.read", "{\"name\":\"specify\"}").is_none()
+    assert host_blood.run_cli.resolve_skill_mock_override(skill_mocks.view_of(), "skill.read", "{\"name\":\"custom-v2\"}").is_some()
+}
+
+test "real_skill_tool_reply_for_role resolves user_roots skills and validate_launch_handoffs reports specific errors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("sakti-cli-user-skills-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let user_skill_dir = std.path.join(dir.path(), "skills/demo-user")
+        std.sys.Fs.make_dir_all(user_skill_dir.clone())?
+        std.sys.write_text(
+            std.path.join(user_skill_dir, "SKILL.md"),
+            "---\nname: demo-user\ndescription: Demo user skill.\n---\nHello from user root.\n",
+        )?
+        let .Some(found) = host_blood.run_cli.real_skill_tool_reply_for_role(
+            .None,
+            .Specify,
+            host_blood.toolkits.codemode.ToolCall { call_id: 1u64, name: "skill.read", args_json: "{\"name\":\"demo-user\"}" },
+            .None,
+            [dir.path()],
+        ) else { assert false; return }
+        assert found.ok && found.result_json.contains("Hello from user root.")
+
+        let mode_err = host_blood.run_cli.validate_dag_request(host_blood.run_cli.ValidateDagRequest {
+            name: "valid_launch_handoffs",
+            params_json: "{}",
+            final_text: "{\"mode\":\"dag\",\"handoffs\":[]}",
+        })
+        assert mode_err.verdict == "fail" && mode_err.reason.contains("unexpected_field:mode")
+    }
+}

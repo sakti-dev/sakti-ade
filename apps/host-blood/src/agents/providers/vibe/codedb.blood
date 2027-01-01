@@ -3,7 +3,7 @@ namespace host_blood.agents.providers.vibe
 // Vibe CodeDB MCP tool allowlist, prompt guidance prefix, and registration builder.
 // Port of apps/host/src/harnesses/providers/vibe/worker/codedb.rs.
 
-pub const VIBE_CODEDB_MAX_PROMPT_BYTES: u64 = 256 * 1024
+pub const VIBE_CODEDB_MAX_PROMPT_BYTES: u64 = 16 * 1024 * 1024
 
 pub const VIBE_CODEDB_TOOLS: [str; 14] = [
     "read_file",

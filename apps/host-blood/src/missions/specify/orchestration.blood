@@ -1,14 +1,12 @@
 namespace host_blood.missions.specify
 
 @derive(std.Json, Eq)
-@std.Json(deny_unknown_fields)
 pub struct SubmitOrchestration {
     pub revision: u32,
     pub modes: OrchestrationModes,
 }
 
 @derive(std.Json, Eq)
-@std.Json(deny_unknown_fields)
 pub struct OrchestrationModes {
     pub seq: SequentialPlan,
     pub dag: ParallelPlan,
@@ -18,7 +16,6 @@ pub struct OrchestrationModes {
 }
 
 @derive(std.Json, Eq)
-@std.Json(deny_unknown_fields)
 pub struct OrchestrationCoverage {
     pub seq: Map<str, Vec<str>>,
     pub dag: Map<str, Vec<str>>,
@@ -26,20 +23,18 @@ pub struct OrchestrationCoverage {
 }
 
 @derive(std.Json, Eq)
-@std.Json(deny_unknown_fields)
 pub struct SequentialPlan {
     pub builder: host_blood.contracts.Configuration,
     pub steps: Vec<OrchestrationStep>,
 }
 
 @derive(std.Json, Eq)
-@std.Json(deny_unknown_fields)
 pub struct ParallelPlan {
     pub steps: Vec<OrchestrationStep>,
 }
 
 @derive(std.Json, Eq)
-@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields)
+@std.Json(tag: "kind", rename_all: "snake_case")
 pub enum OrchestrationStep {
     Todo { id: str, title: str },
     WorkSlice {
@@ -93,7 +88,7 @@ priv fn preview_nodes(steps: Vec<OrchestrationStep>) -> Vec<PreviewNode> {
 }
 
 priv fn preview_label_valid(id: str, title: str) -> bool {
-    if id.len() == 0u64 || id.len() > 64u64 || title.trim().len() == 0u64 || title.len() > 128u64 {
+    if id.len() == 0u64 || id.len() > 256u64 || title.trim().len() == 0u64 || title.len() > 1024u64 {
         return false
     }
     for byte in std.bytes.of_str(id).view_of() {
@@ -125,7 +120,7 @@ priv fn preview_seq(nodes: Vec<PreviewNode>) -> PreviewGraph {
     let ancestors: Map<str, Vec<str>> = Map.new()
     if nodes.len() == 0u64 { return PreviewGraph { ancestors, error: .Some("sequential_steps_required") } }
     if !preview_labels(nodes.clone()) { return PreviewGraph { ancestors, error: .Some("invalid_or_duplicate_step") } }
-    if nodes.len() < 2u64 || nodes.len() > 33u64 {
+    if nodes.len() < 2u64 || nodes.len() > 512u64 {
         return PreviewGraph { ancestors, error: .Some("invalid_sequential_steps") }
     }
     let preceding: Vec<str> = []
@@ -162,7 +157,7 @@ priv fn preview_parallel(nodes: Vec<PreviewNode>, projects: Vec<str>, max: bool)
             .Todo => {},
         }
     }
-    if workers == 0u64 || workers > 64u64 || verifies.len() != 1u64 ||
+    if workers == 0u64 || workers > 512u64 || verifies.len() != 1u64 ||
         (max && (freezes.len() == 0u64 || freezes.len() > projects.len())) || (!max && freezes.len() != 0u64) {
         return PreviewGraph { ancestors, error: .Some("invalid_parallel_steps") }
     }
@@ -170,7 +165,7 @@ priv fn preview_parallel(nodes: Vec<PreviewNode>, projects: Vec<str>, max: bool)
     for node in nodes.view_of() {
         let unique: Vec<str> = []
         for dependency in node.dependencies.view_of() {
-            if unique.contains(dependency.clone()) || unique.len() == 32u64 {
+            if unique.contains(dependency.clone()) || unique.len() == 512u64 {
                 return PreviewGraph { ancestors, error: .Some("invalid_dependencies") }
             }
             unique.push(dependency.clone())
@@ -187,7 +182,7 @@ priv fn preview_parallel(nodes: Vec<PreviewNode>, projects: Vec<str>, max: bool)
             }
         }
         if node.kind == .Freeze && (node.summary.trim().len() == 0u64 ||
-            node.summary.len() > 1024u64 || node.dependencies.len() != 0u64) {
+            node.summary.len() > 16_384u64 || node.dependencies.len() != 0u64) {
             return PreviewGraph { ancestors, error: .Some("invalid_contract_freeze") }
         }
     }

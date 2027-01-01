@@ -291,6 +291,7 @@ pub fn apply_update(mut run: Run, update: host_blood.agents.RunUpdate, bound: bo
             finish_step(run, .Failed, .Some("harness_failed"))
         },
         .ToolRequest(_) => finish_step(run, .Failed, .Some("harness_failed")),
+        .Failed { code, .. } => finish_step(run, .Failed, .Some(code.clone())),
         .Completed => finish_step(run, .Completed, .None),
     }
 }

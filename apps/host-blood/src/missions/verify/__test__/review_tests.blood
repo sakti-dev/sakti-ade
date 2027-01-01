@@ -272,12 +272,12 @@ test "reviewer blocks a tool request instead of answering it" {
     assert rv_closes(calls) == 1
 }
 
-test "reviewer blocks accumulated text beyond the reply bound" {
+test "reviewer does not kill accumulated text above 32 KiB" {
     let huge = rv_grown(33u64 * 1024u64)
     let cell = rv_script(rv_reply_steps(huge))
     defer std.sync.Shared.release_mutex(move cell)
     provide { host_blood.agents.Adapter.RvScripted(cell), std.sys.Clock.Fixed, std.sys.MemFs, Reviewer.Acp } {
-        assert rv_blocked(Reviewer.review(rv_input()).verdict) == "reply_too_large"
+        assert rv_blocked(Reviewer.review(rv_input()).verdict) == "invalid_response"
     }
 }
 

@@ -533,8 +533,9 @@ pub fn drive_initial_verify(path: str) -> i32 needs {
         role: .Verify,
         request: request.clone(),
         policy: host_blood.agents.runtime.LoopPolicy {
-            timeout: .TotalMs(30_000u64),
-            reply_limit: .Some(host_blood.agents.runtime.ReplyLimitMode.Fail { code: "reply_too_large".clone() }),
+            timeout: .IdleMs(900_000u64),
+            reset_ledger_deadline_per_call: true,
+            reply_limit: .None,
             codemode_policy: .Fail { code: "invalid_response".clone() },
             tool_call_policy: .Fail { code: "invalid_response".clone() },
             poll_wait_ms: 100u64,

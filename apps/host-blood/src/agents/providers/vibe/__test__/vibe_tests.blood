@@ -117,6 +117,7 @@ priv fn is_pending(update: host_blood.agents.RunUpdate) -> bool {
 priv fn failed(outcome: std.Result<host_blood.agents.RunUpdate, host_blood.agents.AdapterError>) -> bool {
     match outcome {
         .Err(error) => error == host_blood.agents.AdapterError.Failed,
+        .Ok(.Failed { .. }) => true,
         .Ok(_) => false,
     }
 }
@@ -259,6 +260,7 @@ test "provider auth error is auth required" {
         let outcome = try { host_blood.agents.Adapter.next(run_id, 5000)? }
         match outcome {
             .Err(error) => assert error == host_blood.agents.AdapterError.AuthRequired,
+            .Ok(.Failed { code, .. }) => assert code == "harness_auth_required",
             .Ok(_) => assert false,
         }
     }
@@ -360,18 +362,18 @@ test "history precedes the new prompt text" {
     }
 }
 
-test "an oversized prompt is rejected before the provider sees it" {
+test "a 280 KiB prompt is no longer rejected before the provider sees it" {
     provide { std.sys.SystemProcess, Vibe("/bin/sh", fake_args("normal"), ".") } {
-        // JSON escaping expands this text beyond the encoded prompt limit.
-        let text = std.text.repeat("\\", 140_000u64)
+        let text = std.text.repeat("x", 280_000u64)
         let request = host_blood.agents.RunRequest {
             request_id: "44444444-4444-4444-8444-444444444444",
             effective_selection: host_blood.agents.managed_default(),
             text: text.clone(),
             history: [],
         }
-        let outcome = try { host_blood.agents.Adapter.start(request)? }
-        assert start_failed(outcome)
+        let run_id = host_blood.agents.Adapter.start(request)?
+        assert text_of(host_blood.agents.Adapter.next(run_id, 5000)?) == "hello "
+        host_blood.agents.Adapter.close(run_id)?
     }
 }
 

@@ -4,7 +4,7 @@ namespace host_blood.agents.providers.codex
 // NDJSON frame classification, ID validation, fail-closed request denials, and
 // resume error diagnostics.
 
-pub const CODEX_MAX_FRAME_BYTES: u64 = 4 * 1024 * 1024
+pub const CODEX_MAX_FRAME_BYTES: u64 = 128 * 1024 * 1024
 
 @derive(Copy, Eq)
 pub enum CodexClientError {

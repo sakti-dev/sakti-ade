@@ -7,12 +7,12 @@ namespace host_blood.agents.providers.codex
 // `codex_turn_failure`, `codex_retry_counts`, `codex_owner_matches`, `codex_owner_update_ok`,
 // `codex_admit_codemode_item`, `codex_valid_token`, and `codex_resume_error_reason`.
 
-priv const CX_SETUP_TIMEOUT_MS: u64 = 15000
+priv const CX_SETUP_TIMEOUT_MS: u64 = 90000
 priv const CX_TURN_TIMEOUT_MS: u64 = 180000
 priv const CX_MAX_WAIT_MS: u64 = 600000
 priv const CX_CLOSE_WAIT_NS: u64 = 1000000000
-priv const CX_MAX_OUTPUT_BYTES: u64 = 32768
-priv const CX_MAX_PROMPT_BYTES: u64 = 262144
+priv const CX_MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024
+priv const CX_MAX_PROMPT_BYTES: u64 = 16 * 1024 * 1024
 priv const CX_NEWLINE: u8 = 0x0a
 priv const CX_MCP_PROTOCOL_VERSION: str = "2025-06-18"
 priv const CX_MCP_POLL_NS: u64 = 15_000_000
@@ -1110,11 +1110,11 @@ pub fn codex_adapter_start(
     cwd: str,
 ) -> str needs { std.sys.Process, std.sys.Clock } fails { host_blood.agents.AdapterError } {
     if st.phase is .Active { fail .Failed }
-    if request.request_id.is_empty()
-        || request.text.is_empty()
-        || request.text.len() > CX_MAX_PROMPT_BYTES
-    {
-        fail .Unavailable
+    if request.request_id.is_empty() || request.text.is_empty() {
+        fail .InvalidRequest
+    }
+    if request.text.len() > CX_MAX_PROMPT_BYTES {
+        fail .ReplyTooLarge
     }
     let _ = codex_adapter_resolve(request.effective_selection.clone())?
     st.codemode = false
@@ -1150,7 +1150,7 @@ pub fn codex_adapter_start(
     let turn_deadline = match request.turn_timeout_ms {
         .Some(0u64) => std.u64.MAX,
         .Some(ms) => cdx_sess_deadline(ms),
-        .None => cdx_sess_deadline(CX_TURN_TIMEOUT_MS),
+        .None => std.u64.MAX,
     }
     let thread_id = ""
     let turn_id = ""
@@ -1278,11 +1278,11 @@ pub fn codex_adapter_start_codemode(
     std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Random,
 } fails { host_blood.agents.AdapterError } {
     if st.phase is .Active { fail .Failed }
-    if request.request_id.is_empty()
-        || request.text.is_empty()
-        || request.text.len() > CX_MAX_PROMPT_BYTES
-    {
-        fail .Unavailable
+    if request.request_id.is_empty() || request.text.is_empty() {
+        fail .InvalidRequest
+    }
+    if request.text.len() > CX_MAX_PROMPT_BYTES {
+        fail .ReplyTooLarge
     }
     let _ = codex_adapter_resolve(request.effective_selection.clone())?
     cdx_sess_cleanup_socket(mut st)
@@ -1370,7 +1370,7 @@ pub fn codex_adapter_start_codemode(
     let turn_deadline = match request.turn_timeout_ms {
         .Some(0u64) => std.u64.MAX,
         .Some(ms) => cdx_sess_deadline(ms),
-        .None => cdx_sess_deadline(CX_TURN_TIMEOUT_MS),
+        .None => std.u64.MAX,
     }
     let thread_id = ""
     let turn_id = ""
@@ -1517,6 +1517,7 @@ priv fn cdx_sess_next_codemode_tool(
 priv enum CdxSessNoticeOutcome {
     TextDelta(str),
     Usage(host_blood.agents.AdapterUsageSample),
+    Failed { code: str, message: str },
     Completed,
     Continue,
 }
@@ -1559,10 +1560,6 @@ priv fn cdx_sess_notice_delta(
         fail .Failed
     }
     st.output_bytes += delta.len()
-    if st.output_bytes > CX_MAX_OUTPUT_BYTES {
-        cdx_sess_abort_failed(mut st)
-        fail .Failed
-    }
     st.text_buffer.push(delta.clone())
     delta
 }
@@ -1585,10 +1582,32 @@ priv fn cdx_sess_notice_item(
     }
 }
 
+priv fn cdx_sess_error_code_str(err: CodexClientError) -> str {
+    match err {
+        .AuthRequired => "harness_auth_required",
+        .Timeout => "harness_timeout",
+        .PolicyUnsupported | .UnsupportedConfiguration => "harness_unavailable",
+        .ProviderFailed | .Protocol => "harness_failed",
+    }
+}
+
+priv fn cdx_sess_error_detail(error_raw: str) -> str {
+    let msg = cdx_sess_str_field(error_raw.clone(), "message") ?? ""
+    let extra = cdx_sess_str_field(error_raw, "additionalDetails") ?? ""
+    let combined = if msg.is_empty() {
+        extra
+    } else if extra.is_empty() {
+        msg
+    } else {
+        "${msg}: ${extra}"
+    }
+    host_blood.agents.providers.pi.pi_diagnostic_text(combined)
+}
+
 priv fn cdx_sess_notice_completed(
     mut st: CodexAdapterState,
     params_raw: str,
-) -> () needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+) -> CdxSessNoticeOutcome needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
     let turn_raw = cdx_sess_field_raw(params_raw, "turn") ?? {
         cdx_sess_abort_failed(mut st)
         fail .Failed
@@ -1596,22 +1615,25 @@ priv fn cdx_sess_notice_completed(
     let status = cdx_sess_str_field(turn_raw.clone(), "status") ?? ""
     if status == "failed" {
         let error_raw = cdx_sess_field_raw(turn_raw, "error") ?? "null"
-        let code = codex_turn_failure(error_raw)
+        let code = codex_turn_failure(error_raw.clone())
+        let detail = cdx_sess_error_detail(error_raw)
         cdx_sess_abort_failed(mut st)
-        fail cdx_sess_map_error(code)
+        return .Failed { code: cdx_sess_error_code_str(code), message: detail }
     }
     cdx_sess_finish_child(mut st)
     st.phase = .Completed
+    .Completed
 }
 
 priv fn cdx_sess_notice_error(
     mut st: CodexAdapterState,
     params_raw: str,
-) -> () needs { std.sys.Process } fails { host_blood.agents.AdapterError } {
+) -> CdxSessNoticeOutcome needs { std.sys.Process } {
     let error_raw = cdx_sess_field_raw(params_raw, "error") ?? "null"
-    let code = codex_turn_failure(error_raw)
+    let code = codex_turn_failure(error_raw.clone())
+    let detail = cdx_sess_error_detail(error_raw)
     cdx_sess_abort_failed(mut st)
-    fail cdx_sess_map_error(code)
+    .Failed { code: cdx_sess_error_code_str(code), message: detail }
 }
 
 priv fn cdx_sess_notice_token_usage(
@@ -1661,14 +1683,8 @@ priv fn cdx_sess_apply_notice(
             cdx_sess_notice_item(mut st, params_raw)?
             .Continue
         },
-        "turn/completed" => {
-            cdx_sess_notice_completed(mut st, params_raw)?
-            .Completed
-        },
-        "error" => {
-            cdx_sess_notice_error(mut st, params_raw)?
-            .Continue
-        },
+        "turn/completed" => cdx_sess_notice_completed(mut st, params_raw)?,
+        "error" => cdx_sess_notice_error(mut st, params_raw),
         "turn/started" => .Continue,
         "thread/tokenUsage/updated" => {
             match cdx_sess_notice_token_usage(mut st, line, params_raw)? {
@@ -1743,6 +1759,7 @@ priv fn cdx_sess_process_line(
             match cdx_sess_apply_notice(mut st, line, params_raw, method)? {
                 .TextDelta(delta) => .Some(.TextDelta(delta)),
                 .Usage(sample) => .Some(.Usage(sample)),
+                .Failed { code, message } => .Some(.Failed { code, message }),
                 .Completed => .Some(.Completed),
                 .Continue => .None,
             }

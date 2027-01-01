@@ -696,8 +696,8 @@ pub fn prepare_child(
     }
 }
 
-const MAX_REPLY_CHARS: u64 = 8192u64
-const CHILD_TURN_BUDGET_NS: u64 = 300_000_000_000u64
+const MAX_REPLY_CHARS: u64 = 65_536u64
+const CHILD_TURN_BUDGET_NS: u64 = 900_000_000_000u64
 const READ_WAIT_MS: u64 = 100u64
 
 @derive(std.Json)
@@ -998,7 +998,8 @@ priv fn run_turn(
         )),
         binding: attempt_id.clone(),
         policy: host_blood.agents.runtime.LoopPolicy {
-            timeout: .TotalMs(CHILD_TURN_BUDGET_NS / 1_000_000u64),
+            timeout: .IdleMs(CHILD_TURN_BUDGET_NS / 1_000_000u64),
+            reset_ledger_deadline_per_call: true,
             reply_limit: .Some(.TruncateChars(MAX_REPLY_CHARS)),
             codemode_policy: .Fail { code: "unexpected_codemode".clone() },
             poll_wait_ms: READ_WAIT_MS,

@@ -259,7 +259,8 @@ priv fn plan_run(path: str, request_id: str, context: str) -> i32 needs {
                 tool_binding: .None,
             },
             policy: host_blood.agents.runtime.LoopPolicy {
-                timeout: host_blood.agents.runtime.TimeoutMode.TotalMs(30_000u64),
+                timeout: host_blood.agents.runtime.TimeoutMode.IdleMs(900_000u64),
+                reset_ledger_deadline_per_call: true,
                 codemode_policy: host_blood.agents.runtime.CodeModePolicy.Ignore,
                 tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Allow,
                 poll_wait_ms: 100u64,

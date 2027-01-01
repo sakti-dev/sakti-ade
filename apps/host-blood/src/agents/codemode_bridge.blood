@@ -40,10 +40,10 @@ pub const MAX_ID_BYTES: u64 = 128u64
 
 /// Most calls one turn may correlate. A script run is bounded too, so this is
 /// the bridge's own backstop against a provider that never waits for replies.
-pub const MAX_CALLS_PER_TURN: u64 = 64u64
+pub const MAX_CALLS_PER_TURN: u64 = 512u64
 
-/// Largest script one provider call may carry, matching the helper frame bound.
-pub const MAX_CODE_BYTES: u64 = 65_536u64
+/// Largest script one provider call may carry.
+pub const MAX_CODE_BYTES: u64 = 524_288u64
 
 /// How long an unanswered call stays open before the ledger drops it.
 pub const CALL_LEASE_MS: u64 = 60_000u64
@@ -808,10 +808,41 @@ pub layer Granted: host_blood.toolkits.codemode.ProviderCodeMode needs {
         let report: host_blood.toolkits.codemode.RunReport = host_blood.toolkits.codemode.run_one(script)
         match report.status {
             .Completed => host_blood.toolkits.codemode.ToolReply { ok: true, result_json: report.result_json, board_notice: report.board_notice },
-            .Failed => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: report.result_json, board_notice: report.board_notice },
-            .TimedOut => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"timed_out\"}" },
-            .Cancelled => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"cancelled\"}" },
-            .InvalidReply => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_reply\"}" },
+            .Failed => {
+                let body = if report.result_json.is_empty() {
+                    let line = match report.error_line {
+                        .Some(n) => " at line ${n}",
+                        .None => "",
+                    }
+                    let console = report.console_output.clone().unwrap_or("")
+                    let detail = if console.is_empty() {
+                        "script failed${line}"
+                    } else {
+                        "script failed${line}: ${console}"
+                    }
+                    "{\"code\":\"runtime_error\",\"message\":${std.json.encode(detail)}}"
+                } else {
+                    report.result_json
+                }
+                host_blood.toolkits.codemode.ToolReply { ok: false, result_json: body, board_notice: report.board_notice }
+            },
+            .TimedOut => {
+                let body = if report.result_json.is_empty() {
+                    "{\"code\":\"timed_out\",\"message\":\"codemode script timed out\"}"
+                } else {
+                    report.result_json
+                }
+                host_blood.toolkits.codemode.ToolReply { ok: false, result_json: body, board_notice: report.board_notice }
+            },
+            .Cancelled => host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"cancelled\",\"message\":\"codemode script cancelled\"}" },
+            .InvalidReply => {
+                let body = if report.result_json.is_empty() {
+                    "{\"code\":\"invalid_reply\",\"message\":\"codemode helper returned an invalid reply\"}"
+                } else {
+                    report.result_json
+                }
+                host_blood.toolkits.codemode.ToolReply { ok: false, result_json: body, board_notice: report.board_notice }
+            },
         }
     }
 }

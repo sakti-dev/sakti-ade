@@ -6,6 +6,7 @@ pub struct RunToolMock {
     pub ok: bool = true,
     pub result_json: str = "{}",
     pub match_args_contains: str = "",
+    pub max_calls: u64 = 0u64,
 }
 
 @derive(std.Json)
@@ -106,33 +107,89 @@ pub fn parse_agent_role(raw: str) -> host_blood.agents.runtime.AgentRole {
     }
 }
 
-pub fn resolve_tool_mock(
-    mocks: Vec<RunToolMock>,
+/// Check whether a mock with `match_args_contains` explicitly overrides a
+/// real `skill.read` call (supports `v(N)` vs `v(N+1)` A/B skill testing while
+/// never shadowing unrelated skills like built-in `specify`).
+pub fn resolve_skill_mock_override(
+    mocks: [RunToolMock],
     tool_name: str,
     args_json: str,
-) -> host_blood.toolkits.codemode.ToolReply {
-    for mock in mocks.view_of() {
+) -> Option<host_blood.toolkits.codemode.ToolReply> {
+    for mock in mocks {
         if mock.tool_name == tool_name && !mock.match_args_contains.is_empty() {
             if args_json.contains(mock.match_args_contains) {
-                return host_blood.toolkits.codemode.ToolReply {
+                return .Some(host_blood.toolkits.codemode.ToolReply {
                     ok: mock.ok,
                     result_json: mock.result_json.clone(),
-                }
+                })
             }
         }
     }
-    for mock in mocks.view_of() {
-        if mock.tool_name == tool_name && mock.match_args_contains.is_empty() {
-            return host_blood.toolkits.codemode.ToolReply {
-                ok: mock.ok,
-                result_json: mock.result_json.clone(),
+    .None
+}
+
+/// Resolve a tool mock with optional per-mock `max_calls` hit tracking.
+/// Active one-shot mocks (`max_calls > 0` with remaining hits) are checked
+/// first so a `max_calls: 1` rejection mock fires before a permanent success
+/// mock, then expires cleanly for the retry.
+pub fn resolve_tool_mock_with_counts(
+    mocks: Vec<RunToolMock>,
+    mut counts: Vec<u64>,
+    tool_name: str,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply {
+    while counts.len() < mocks.len() {
+        counts.push(0u64)
+    }
+    // 1. Active bounded mocks (`max_calls > 0`), matching filter first then unconditional.
+    for i in 0u64..mocks.len() {
+        let mock = mocks[i].clone()
+        let used = counts[i]
+        if mock.tool_name == tool_name && mock.max_calls > 0u64 && used < mock.max_calls {
+            if !mock.match_args_contains.is_empty() && args_json.contains(mock.match_args_contains) {
+                counts[i] = used + 1u64
+                return host_blood.toolkits.codemode.ToolReply { ok: mock.ok, result_json: mock.result_json.clone() }
             }
+        }
+    }
+    for i in 0u64..mocks.len() {
+        let mock = mocks[i].clone()
+        let used = counts[i]
+        if mock.tool_name == tool_name && mock.max_calls > 0u64 && used < mock.max_calls {
+            if mock.match_args_contains.is_empty() {
+                counts[i] = used + 1u64
+                return host_blood.toolkits.codemode.ToolReply { ok: mock.ok, result_json: mock.result_json.clone() }
+            }
+        }
+    }
+    // 2. Unlimited mocks (`max_calls == 0`), matching filter first then fallback.
+    for i in 0u64..mocks.len() {
+        let mock = mocks[i].clone()
+        if mock.tool_name == tool_name && mock.max_calls == 0u64 && !mock.match_args_contains.is_empty() {
+            if args_json.contains(mock.match_args_contains) {
+                return host_blood.toolkits.codemode.ToolReply { ok: mock.ok, result_json: mock.result_json.clone() }
+            }
+        }
+    }
+    for i in 0u64..mocks.len() {
+        let mock = mocks[i].clone()
+        if mock.tool_name == tool_name && mock.max_calls == 0u64 && mock.match_args_contains.is_empty() {
+            return host_blood.toolkits.codemode.ToolReply { ok: mock.ok, result_json: mock.result_json.clone() }
         }
     }
     host_blood.toolkits.codemode.ToolReply {
         ok: false,
         result_json: "{\"code\":\"unknown_tool\"}",
     }
+}
+
+pub fn resolve_tool_mock(
+    mocks: Vec<RunToolMock>,
+    tool_name: str,
+    args_json: str,
+) -> host_blood.toolkits.codemode.ToolReply {
+    let counts: Vec<u64> = []
+    resolve_tool_mock_with_counts(mocks, mut counts, tool_name, args_json)
 }
 
 @derive(std.Json)
@@ -362,6 +419,12 @@ priv fn sandbox_external_tool_reply(
             external.allowed_paths.push(sr)
         }
     }
+    for lroot in host_blood.skills.local_skill_roots().view_of() {
+        let lskills = std.path.join(lroot.clone(), "skills")
+        if !external.allowed_paths.contains(lskills.clone()) {
+            external.allowed_paths.push(lskills)
+        }
+    }
     if call.name == "bash" {
         let .Some(raw_cwd) = host_blood.toolkits.workspace.readonly_bash_cwd(call.args_json.clone()) else {
             return .Some(host_blood.toolkits.codemode.ToolReply { ok: false, result_json: "{\"code\":\"invalid_request\"}" })
@@ -478,6 +541,7 @@ pub fn real_skill_tool_reply_for_role(
     role: host_blood.contracts.ToolkitRole,
     call: host_blood.toolkits.codemode.ToolCall,
     builtin_root: Option<str> = .None,
+    user_roots: Vec<str> = [],
 ) -> Option<host_blood.toolkits.codemode.ToolReply> needs { std.sys.Fs } {
     match call.name {
         "skill.read" | "read_skill" => {
@@ -489,6 +553,20 @@ pub fn real_skill_tool_reply_for_role(
             }
             if skills_dir is .Some(sdir) {
                 let base_dir = std.path.join(sdir, raw_name.clone())
+                let skill_file = std.path.join(base_dir.clone(), "SKILL.md")
+                let md_opt: Option<str> = try std.sys.Fs.read_text(skill_file)
+                if md_opt is .Some(md) {
+                    let abs_dir = std.path.resolve(base_dir.clone()) ?? base_dir
+                    let files = host_blood.skills.scan_skill_files(abs_dir.clone(), 10u64)
+                    let content = host_blood.skills.format_skill_content(raw_name.clone(), abs_dir.clone(), md, files)
+                    return .Some(host_blood.toolkits.codemode.ToolReply {
+                        ok: true,
+                        result_json: "{\"name\":${std.json.encode(raw_name)},\"directory\":${std.json.encode(abs_dir)},\"content\":${std.json.encode(content)}}",
+                    })
+                }
+            }
+            for uroot in user_roots.view_of() {
+                let base_dir = std.path.join(std.path.join(uroot.clone(), "skills"), raw_name.clone())
                 let skill_file = std.path.join(base_dir.clone(), "SKILL.md")
                 let md_opt: Option<str> = try std.sys.Fs.read_text(skill_file)
                 if md_opt is .Some(md) {
@@ -677,6 +755,7 @@ pub fn real_codedb_tool_reply(
 
 priv layer StaticMockDispatcher(
     mocks: Vec<RunToolMock>,
+    mock_counts: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
     root_dir: str,
     live_reads: bool,
     sandbox_dir: Option<str>,
@@ -697,19 +776,33 @@ priv layer StaticMockDispatcher(
         let reply = if is_codedb && !mock_present && codedb_state_dir.clone() is .Some(cd_state) {
             match real_codedb_tool_reply(cd_state, sandbox_dir.clone(), scope.clone(), repaired_call.clone()) {
                 .Some(r) => r,
-                .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
+                .None => std.sync.Shared.with_mutex(mock_counts) { mut counts =>
+                    resolve_tool_mock_with_counts(mocks.clone(), mut counts, repaired_call.name, repaired_call.args_json)
+                },
             }
-        } else if is_skill && !mock_present {
-            let sdir_skills = skills_dir_for_eval(root_dir.clone())
-            let builtin_root = host_blood.skills.builtin_skills_root_from_env()
-            match real_skill_tool_reply_for_role(sdir_skills, role, repaired_call.clone(), builtin_root) {
-                .Some(r) => r,
-                .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
+        } else if is_skill {
+            // Explicit match_args_contains mocks override individual skills for
+            // A/B testing (`v(N)` vs `v(N+1)`) without shadowing real skills.
+            match resolve_skill_mock_override(mocks.view_of(), repaired_call.name.clone(), repaired_call.args_json.clone()) {
+                .Some(override_reply) => override_reply,
+                .None => {
+                    let sdir_skills = skills_dir_for_eval(root_dir.clone())
+                    let builtin_root = host_blood.skills.builtin_skills_root_from_env()
+                    let user_roots = host_blood.skills.local_skill_roots()
+                    match real_skill_tool_reply_for_role(sdir_skills, role, repaired_call.clone(), builtin_root, user_roots) {
+                        .Some(r) => r,
+                        .None => std.sync.Shared.with_mutex(mock_counts) { mut counts =>
+                            resolve_tool_mock_with_counts(mocks.clone(), mut counts, repaired_call.name, repaired_call.args_json)
+                        },
+                    }
+                },
             }
         } else if host_blood.external_workspace_operand(repaired_call.clone()) {
             match sandbox_external_tool_reply(data_for_ext, scope.clone(), repaired_call.clone()) {
                 .Some(r) => r,
-                .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
+                .None => std.sync.Shared.with_mutex(mock_counts) { mut counts =>
+                    resolve_tool_mock_with_counts(mocks.clone(), mut counts, repaired_call.name, repaired_call.args_json)
+                },
             }
         } else if sandbox_dir.clone() is .Some(sdir) {
             match sandbox_tool_reply(sdir, scope.clone(), repaired_call.clone()) {
@@ -717,16 +810,22 @@ priv layer StaticMockDispatcher(
                 .None => if live_reads {
                     match live_read_tool_reply(root_dir.clone(), repaired_call.name.clone(), repaired_call.args_json.clone()) {
                         .Some(r2) => r2,
-                        .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
+                        .None => std.sync.Shared.with_mutex(mock_counts) { mut counts =>
+                            resolve_tool_mock_with_counts(mocks.clone(), mut counts, repaired_call.name, repaired_call.args_json)
+                        },
                     }
                 } else {
-                    resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json)
+                    std.sync.Shared.with_mutex(mock_counts) { mut counts =>
+                        resolve_tool_mock_with_counts(mocks.clone(), mut counts, repaired_call.name, repaired_call.args_json)
+                    }
                 },
             }
         } else if live_reads {
             match live_read_tool_reply(root_dir.clone(), repaired_call.name.clone(), repaired_call.args_json.clone()) {
                 .Some(r2) => r2,
-                .None => resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json),
+                .None => std.sync.Shared.with_mutex(mock_counts) { mut counts =>
+                    resolve_tool_mock_with_counts(mocks.clone(), mut counts, repaired_call.name, repaired_call.args_json)
+                },
             }
         } else if !mock_present && (repaired_call.name == "read" || repaired_call.name == "ls") {
             host_blood.toolkits.codemode.ToolReply {
@@ -734,7 +833,9 @@ priv layer StaticMockDispatcher(
                 result_json: "{\"code\":\"not_found\",\"message\":\"no workspace files mounted\"}",
             }
         } else {
-            resolve_tool_mock(mocks.clone(), repaired_call.name, repaired_call.args_json)
+            std.sync.Shared.with_mutex(mock_counts) { mut counts =>
+                resolve_tool_mock_with_counts(mocks.clone(), mut counts, repaired_call.name, repaired_call.args_json)
+            }
         }
         match repair_note {
             .Some(note) => {
@@ -1240,6 +1341,23 @@ priv fn extract_launch_handoffs(
     .None
 }
 
+priv fn diagnose_launch_decode_failure(final_text: str) -> str {
+    let candidate = extract_single_json_fence(final_text.clone()).unwrap_or(final_text.clone())
+    if !candidate.contains("\"handoffs\"") {
+        return "missing LeaderControlLaunch json"
+    }
+    if candidate.contains("\"mode\"") {
+        return "invalid LeaderControlLaunch json: unexpected_field:mode"
+    }
+    if candidate.contains("\"todos\"") && !candidate.contains("\"required\"") {
+        return "invalid LeaderControlLaunch json: missing_todo_required"
+    }
+    match try std.json.decode<host_blood.missions.specify.LeaderControlLaunch>(candidate) {
+        .Ok(_) => "missing LeaderControlLaunch json",
+        .Err(_) => "invalid LeaderControlLaunch json (check required fields such as todos[].required and no unknown fields)",
+    }
+}
+
 priv fn validate_launch_handoffs_request(
     params_json: str,
     final_text: str,
@@ -1248,8 +1366,8 @@ priv fn validate_launch_handoffs_request(
         .Ok(p) => p,
         .Err(_) => return dag_err("valid_launch_handoffs", 0.0, "invalid LaunchHandoffsParams json"),
     }
-    let .Some(launch) = extract_launch_handoffs(final_text) else {
-        return dag_err("valid_launch_handoffs", 0.0, "missing LeaderControlLaunch json")
+    let .Some(launch) = extract_launch_handoffs(final_text.clone()) else {
+        return dag_err("valid_launch_handoffs", 0.0, diagnose_launch_decode_failure(final_text))
     }
     if launch.handoffs.is_empty() {
         return dag_err("valid_launch_handoffs", 0.0, "handoffs_empty")
@@ -1485,7 +1603,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
 }
 
 priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs {
-    std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
 } {
     if host_blood.skills.builtin_skills_root_from_env() is .Some(skills_root) {
         host_blood.skills.materialize_builtin_skills(skills_root)
@@ -1645,9 +1763,11 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
                 std.sys.Fs.remove_tree(d) ?? ()
             }
         }
-        provide {
+        let mock_counts: std.sync.Shared<std.sync.Mutex<Vec<u64>>> =
+            std.sync.Shared.new_mutex([])
+        let run_out = provide {
             host_blood.agents.runtime.NoopAgentObserver,
-            StaticMockDispatcher(req.mocks.clone(), req.cwd.clone(), req.live_reads, sandbox_abs, codedb_state_dir, toolkit_role_for_agent(parsed_role)),
+            StaticMockDispatcher(req.mocks.clone(), mock_counts, req.cwd.clone(), req.live_reads, sandbox_abs, codedb_state_dir, toolkit_role_for_agent(parsed_role)),
             NeverCancelled,
             TraceCodeModeObserver(cm_sink, cm_start_ns),
             host_blood.toolkits.codemode.ProcessRuntime.ObservedForRole(
@@ -1670,6 +1790,8 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
         } {
             host_blood.agents.runtime.run_agent(spec)
         }
+        std.sync.Shared.release_mutex(move mock_counts)
+        run_out
     } else {
         provide {
             host_blood.agents.runtime.NoopAgentObserver,
@@ -1702,7 +1824,14 @@ priv fn execute_run(req: RunRequest) -> Result<eval_trace.EvalTrace, str> needs 
         .Stale { trace: .Some(tr), .. } => tr,
         .Unavailable { trace: .Some(tr), .. } => tr,
         .TimedOut { trace: .Some(tr), .. } => tr,
-        .Failed { trace: .Some(tr), .. } => tr,
+        .Failed { code, partial_text, detail, trace: .Some(tr), .. } => {
+            let suffix = match detail {
+                .Some(msg) => " detail=${msg}",
+                .None => "",
+            }
+            std.sys.Stdio.eprintln("sakti-run failed: code=${code}${suffix} partial_len=${partial_text.len()} events=${tr.events.len()}")
+            tr
+        },
         _ => eval_trace.empty_trace(provider_label, model_label),
     }
     if !observed_cm.is_empty() {

@@ -210,7 +210,7 @@ test "codex fake peer streams deltas, enforces item policy, maps auth errors and
                 history: [],
             })?
             let auth = try { host_blood.agents.Adapter.next(r3, 2000u64)? }
-            assert auth is .Err(.AuthRequired)
+            assert auth is .Ok(.Failed { code: "harness_auth_required", .. })
 
             // 4. Server-initiated approval request is declined and fails closed.
             std.sys.write_text(mode_file, "approval_request")?

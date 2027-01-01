@@ -7,10 +7,10 @@ namespace host_blood.agents.providers.pi
 // and `close` or layer release always reaps the child and deletes the private
 // launch directory.
 
-priv const PA_SETUP_TIMEOUT_MS: u64 = 15000
+priv const PA_SETUP_TIMEOUT_MS: u64 = 90000
 priv const PA_TURN_TIMEOUT_MS: u64 = 180000
 priv const PA_MAX_WAIT_MS: u64 = 600000
-priv const PA_MAX_HISTORY_EXCHANGES: u64 = 64
+priv const PA_MAX_HISTORY_EXCHANGES: u64 = 4096
 
 @derive(Copy, Eq)
 priv enum PiAdapterPhase {
@@ -48,6 +48,7 @@ pub struct PiAdapterState {
     output_bytes: u64 = 0,
     explicit_settle: bool = false,
     failure_code: Option<PiSessionError> = .None,
+    failure_detail: str = "",
     buffered: Option<str> = .None,
     boundary: PiSessionBoundary,
     phase: PiAdapterPhase = .Idle,
@@ -158,6 +159,7 @@ priv fn pa_clear_run(mut st: PiAdapterState, abort_child: bool) -> () needs { st
     st.streamed = ""
     st.output_bytes = 0u64
     st.failure_code = .None
+    st.failure_detail = ""
 }
 
 pub fn pi_adapter_release(move state: std.sync.Mutex<PiAdapterState>) -> () needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
@@ -209,12 +211,14 @@ pub fn pi_adapter_start(
     std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
 } fails { host_blood.agents.AdapterError } {
     if st.phase is .Active { fail .Failed }
-    if request.request_id.is_empty()
-        || request.text.is_empty()
-        || request.text.len() > PI_MAX_PROMPT_BYTES
-        || request.history.len() > PA_MAX_HISTORY_EXCHANGES
-    {
-        fail .Unavailable
+    if request.request_id.is_empty() || request.text.is_empty() {
+        fail .InvalidRequest
+    }
+    if request.text.len() > PI_MAX_PROMPT_BYTES {
+        fail .ReplyTooLarge
+    }
+    if request.history.len() > PA_MAX_HISTORY_EXCHANGES {
+        fail .InvalidRequest
     }
     let resolved = pi_adapter_resolve(request.effective_selection.clone())?
     let executable = match executable_override {
@@ -245,7 +249,7 @@ pub fn pi_adapter_start(
     let turn_deadline = match request.turn_timeout_ms {
         .Some(0u64) => std.u64.MAX,
         .Some(ms) => ps_deadline(ms),
-        .None => ps_deadline(PA_TURN_TIMEOUT_MS),
+        .None => std.u64.MAX,
     }
     let boundary = PiSessionBoundary {}
     let provider = ""
@@ -472,12 +476,14 @@ pub fn pi_adapter_start_codemode(
     std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
 } fails { host_blood.agents.AdapterError } {
     if st.phase is .Active { fail .Failed }
-    if request.request_id.is_empty()
-        || request.text.is_empty()
-        || request.text.len() > PI_MAX_PROMPT_BYTES
-        || request.history.len() > PA_MAX_HISTORY_EXCHANGES
-    {
-        fail .Unavailable
+    if request.request_id.is_empty() || request.text.is_empty() {
+        fail .InvalidRequest
+    }
+    if request.text.len() > PI_MAX_PROMPT_BYTES {
+        fail .ReplyTooLarge
+    }
+    if request.history.len() > PA_MAX_HISTORY_EXCHANGES {
+        fail .InvalidRequest
     }
     let resolved = pi_adapter_resolve(request.effective_selection.clone())?
     let executable = match executable_override {
@@ -522,7 +528,7 @@ pub fn pi_adapter_start_codemode(
     let turn_deadline = match request.turn_timeout_ms {
         .Some(0u64) => std.u64.MAX,
         .Some(ms) => ps_deadline(ms),
-        .None => ps_deadline(PA_TURN_TIMEOUT_MS),
+        .None => std.u64.MAX,
     }
     let boundary = PiSessionBoundary {}
     let provider = ""
@@ -847,6 +853,7 @@ priv fn pa_handle_message_start(mut st: PiAdapterState, event_json: str) -> PaDi
     if pi_object_field_raw_last(event_json, "message") is .Some(msg_raw) {
         if ps_str_field(msg_raw, "role") == .Some("assistant") {
             st.streamed = ""
+            st.output_bytes = 0u64
         }
     }
     .Continue
@@ -873,10 +880,6 @@ priv fn pa_handle_message_update(
                 return .Continue
             }
             st.output_bytes += delta.len()
-            if st.output_bytes > PI_MAX_OUTPUT_BYTES {
-                pa_fail_run(mut st, .Failed)?
-                return .Continue
-            }
             st.streamed.push(delta.clone())
             if !delta.is_empty() {
                 return .Update(.TextDelta(delta))
@@ -886,23 +889,49 @@ priv fn pa_handle_message_update(
     .Continue
 }
 
+priv fn pa_error_code_str(err: host_blood.agents.AdapterError) -> str {
+    match err {
+        .Unavailable => "harness_unavailable",
+        .AuthRequired => "harness_auth_required",
+        .Failed => "harness_failed",
+        .TimedOut => "harness_timeout",
+        .InvalidRequest => "invalid_request",
+        .ReplyTooLarge => "reply_too_large",
+    }
+}
+
+priv fn pa_fail_update(
+    mut st: PiAdapterState,
+    err: host_blood.agents.AdapterError,
+    detail: str,
+) -> PaDispatch needs {
+    std.sys.Process, std.sys.Fs, std.os.Libc,
+} {
+    pa_clear_run(mut st, true)
+    st.phase = .Failed
+    .Update(.Failed { code: pa_error_code_str(err), message: detail.clone() })
+}
+
 priv fn pa_handle_message_error(
     mut st: PiAdapterState,
     msg_raw: str,
-) -> () needs {
+) -> PaDispatch needs {
     std.sys.Process, std.sys.Fs, std.os.Libc,
-} fails { host_blood.agents.AdapterError } {
+} {
     let err_raw = pi_object_field_raw_last(msg_raw, "errorMessage") ?? "\"\""
     let err_text = pi_json_string(err_raw.clone()) ?? err_raw
-    let code = ps_map_wire_error(pi_classify_error_message(err_text))
+    let code = ps_map_wire_error(pi_classify_error_message(err_text.clone()))
+    let detail = pi_error_detail(err_text).unwrap_or("")
     let has_retry = match st.conn {
         .Some(c) => c.retry,
         .None => false,
     }
     if !has_retry || code == .AuthRequired || code == .SubscriptionInactive {
-        pa_fail_run(mut st, pa_map_error(code))?
+        return pa_fail_update(mut st, pa_map_error(code), detail)
     }
     st.failure_code = .Some(code)
+    st.failure_detail = detail
+    .Continue
 }
 
 priv fn pa_handle_stop_reason(
@@ -913,13 +942,10 @@ priv fn pa_handle_stop_reason(
     std.sys.Process, std.sys.Fs, std.os.Libc,
 } fails { host_blood.agents.AdapterError } {
     match stop_opt {
-        .Some("stop") => {
+        .Some("stop") | .Some("length") | .Some("max_tokens") => {
             match try ps_extract_text_content(msg_raw.clone()) {
                 .Ok(text) => st.answer = text,
-                .Err(err) => {
-                    pa_fail_run(mut st, pa_map_error(err))?
-                    return .Continue
-                },
+                .Err(err) => return pa_fail_update(mut st, pa_map_error(err), "failed to decode assistant message content"),
             }
             pa_usage_dispatch(msg_raw.clone())
         },
@@ -928,14 +954,9 @@ priv fn pa_handle_stop_reason(
             st.answer = ""
             pa_usage_dispatch(msg_raw.clone())
         },
-        .Some("error") => {
-            pa_handle_message_error(mut st, msg_raw)?
-            .Continue
-        },
-        _ => {
-            pa_fail_run(mut st, .Failed)?
-            .Continue
-        },
+        .Some("error") => pa_handle_message_error(mut st, msg_raw),
+        .Some(other) => pa_fail_update(mut st, .Failed, "unexpected stopReason: ${other}"),
+        .None => pa_fail_update(mut st, .Failed, "missing stopReason on assistant message_end"),
     }
 }
 
@@ -950,12 +971,6 @@ priv fn pa_handle_message_end(
     if ps_str_field(msg_raw.clone(), "role") != .Some("assistant") {
         return .Continue
     }
-    if ps_str_field(msg_raw.clone(), "provider") != .Some(st.provider.clone())
-        || ps_str_field(msg_raw.clone(), "model") != .Some(st.model_id.clone())
-    {
-        pa_fail_run(mut st, .Unavailable)?
-        return .Continue
-    }
     let stop_opt = ps_str_field(msg_raw.clone(), "stopReason")
     pa_handle_stop_reason(mut st, msg_raw, stop_opt)?
 }
@@ -966,9 +981,13 @@ priv fn pa_finish_completion(
     std.sys.Process, std.sys.Fs, std.os.Libc,
 } fails { host_blood.agents.AdapterError } {
     let rem_opt = pa_completion_rem(st.answer.clone(), st.streamed.clone(), st.tool_ran)
-    let .Some(rem) = rem_opt else {
-        pa_fail_run(mut st, .Failed)?
-        return .Continue
+    let rem = match rem_opt {
+        .Some(r) => r,
+        .None => if !st.answer.is_empty() && st.streamed.is_empty() {
+            st.answer.clone()
+        } else {
+            ""
+        },
     }
     if !rem.is_empty() {
         st.pending_tail = rem
@@ -995,8 +1014,8 @@ priv fn pa_handle_agent_end(
                     .Continue
                 },
                 _ => {
-                    pa_fail_run(mut st, pa_map_error(code))?
-                    .Continue
+                    let detail = st.failure_detail.clone()
+                    pa_fail_update(mut st, pa_map_error(code), detail)
                 },
             }
         },
@@ -1009,8 +1028,8 @@ priv fn pa_handle_agent_settled(
     std.sys.Process, std.sys.Fs, std.os.Libc,
 } fails { host_blood.agents.AdapterError } {
     if st.failure_code is .Some(code) {
-        pa_fail_run(mut st, pa_map_error(code))?
-        return .Continue
+        let detail = st.failure_detail.clone()
+        return pa_fail_update(mut st, pa_map_error(code), detail)
     }
     pa_finish_completion(mut st)?
 }
@@ -1018,17 +1037,18 @@ priv fn pa_handle_agent_settled(
 priv fn pa_handle_auto_retry_end(
     mut st: PiAdapterState,
     event_json: str,
-) -> () needs {
+) -> PaDispatch needs {
     std.sys.Process, std.sys.Fs, std.os.Libc,
-} fails { host_blood.agents.AdapterError } {
+} {
     if pi_retry_recovered(event_json.clone()) {
         st.failure_code = .None
-        return
+        return .Continue
     }
     let final_raw = pi_object_field_raw_last(event_json, "finalError") ?? "\"\""
     let final_text = pi_json_string(final_raw.clone()) ?? final_raw
-    let code = ps_map_wire_error(pi_classify_error_message(final_text))
-    pa_fail_run(mut st, pa_map_error(code))?
+    let code = ps_map_wire_error(pi_classify_error_message(final_text.clone()))
+    let detail = pi_error_detail(final_text).unwrap_or("")
+    pa_fail_update(mut st, pa_map_error(code), detail)
 }
 
 priv fn pa_dispatch_event(
@@ -1049,14 +1069,8 @@ priv fn pa_dispatch_event(
         "agent_end" => pa_handle_agent_end(mut st)?,
         "agent_settled" => pa_handle_agent_settled(mut st)?,
         "auto_retry_start" => .Continue,
-        "auto_retry_end" => {
-            pa_handle_auto_retry_end(mut st, event_json)?
-            .Continue
-        },
-        "response" | "extension_ui_request" => {
-            pa_fail_run(mut st, .Failed)?
-            .Continue
-        },
+        "auto_retry_end" => pa_handle_auto_retry_end(mut st, event_json),
+        "response" | "extension_ui_request" => .Continue,
         _ => .Continue,
     }
 }

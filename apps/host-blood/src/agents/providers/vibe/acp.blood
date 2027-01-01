@@ -19,12 +19,12 @@ namespace host_blood.agents.providers.vibe
 pub const VIBE_AGENT_ID: str = "vibe"
 
 /// Bounds mirrored from the Rust Host so a malformed request never reaches a process.
-priv const MAX_HISTORY_TEXT_BYTES: u64 = 8192
-priv const MAX_HISTORY_EXCHANGES: u64 = 64
-priv const MAX_PROMPT_BYTES: u64 = 262144
-priv const MAX_FRAME_BYTES: u64 = 1048576
-priv const MAX_REPLY_BYTES: u64 = 32768
-priv const SETUP_TIMEOUT_MS: u64 = 15000
+priv const MAX_HISTORY_TEXT_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_HISTORY_EXCHANGES: u64 = 4096
+priv const MAX_PROMPT_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_REPLY_BYTES: u64 = 16 * 1024 * 1024
+priv const SETUP_TIMEOUT_MS: u64 = 90000
 priv const CLOSE_WAIT_NS: u64 = 1000000000
 priv const MAX_WAIT_MS: u64 = 600000
 
@@ -158,7 +158,7 @@ priv enum Setup {
 /// the fields setup needs, and a request is a server-initiated call we answer.
 priv enum Frame {
     Response(ResponseFrame),
-    Failure { id: u64, code: i64 },
+    Failure { id: u64, code: i64, message: str },
     Text { session_id: str, text: str },
     Usage { session_id: str, used: u64, size: u64 },
     CodeMode { session_id: str, code: str },
@@ -180,7 +180,7 @@ priv struct ResponseFrame {
 /// A reply awaited during session setup.
 priv enum Reply {
     Response(ResponseFrame),
-    Failure { code: i64 },
+    Failure { code: i64, message: str },
     Lost,
 }
 
@@ -264,14 +264,9 @@ priv fn resolve_selection(selection: host_blood.contracts.Selection) -> host_blo
 }
 
 priv fn validate_request(request: host_blood.agents.RunRequest) -> () fails { host_blood.agents.AdapterError } {
-    if request.request_id.is_empty() { fail .Unavailable }
-    if request.text.is_empty() { fail .Unavailable }
-    if request.text.len() > MAX_PROMPT_BYTES { fail .Unavailable }
-    if request.history.len() > MAX_HISTORY_EXCHANGES { fail .Unavailable }
-    for exchange in request.history {
-        if exchange.user_text.len() > MAX_HISTORY_TEXT_BYTES { fail .Unavailable }
-        if exchange.assistant_text.len() > MAX_HISTORY_TEXT_BYTES { fail .Unavailable }
-    }
+    if request.request_id.is_empty() || request.text.is_empty() { fail .InvalidRequest }
+    if request.text.len() > MAX_PROMPT_BYTES { fail .ReplyTooLarge }
+    if request.history.len() > MAX_HISTORY_EXCHANGES { fail .InvalidRequest }
 }
 
 priv fn begin(mut st: VibeState, request: host_blood.agents.RunRequest, program: str, args: std.Vec<str>, cwd: str) -> Start needs { std.sys.Process } {
@@ -335,7 +330,7 @@ priv fn open(
                 return .Failed
             }
         },
-        .Failure { code } => return setup_failure(mut st, code),
+        .Failure { code, .. } => return setup_failure(mut st, code),
         .Lost => {
             stop_failed(mut st)
             return .Failed
@@ -357,7 +352,7 @@ priv fn open(
                 return .AuthRequired
             }
         },
-        .Failure { code } => return setup_failure(mut st, code),
+        .Failure { code, .. } => return setup_failure(mut st, code),
         .Lost => {
             stop_failed(mut st)
             return .Failed
@@ -377,7 +372,7 @@ priv fn open(
             }
             st.run.session_id = reply.session_id.clone()
         },
-        .Failure { code } => return setup_failure(mut st, code),
+        .Failure { code, .. } => return setup_failure(mut st, code),
         .Lost => {
             stop_failed(mut st)
             return .Failed
@@ -399,7 +394,7 @@ priv fn open(
                     return .Unavailable
                 }
             },
-            .Failure { code } => return setup_failure(mut st, code),
+            .Failure { code, .. } => return setup_failure(mut st, code),
             .Lost => {
                 stop_failed(mut st)
                 return .Failed
@@ -421,7 +416,7 @@ priv fn open(
         }
         match await_reply(mut st, id, SETUP_TIMEOUT_MS) {
             .Response(_) => {},
-            .Failure { code } => return setup_failure(mut st, code),
+            .Failure { code, .. } => return setup_failure(mut st, code),
             .Lost => {
                 stop_failed(mut st)
                 return .Failed
@@ -493,27 +488,24 @@ priv fn advance(mut st: VibeState, wait_ms: u64) -> Step needs { std.sys.Process
                     if session_id != st.run.session_id { continue }
                     if text.is_empty() { continue }
                     st.run.reply_bytes += text.len()
-                    if st.run.reply_bytes > MAX_REPLY_BYTES {
-                        stop_failed(mut st)
-                        return .Failed
-                    }
                     return .Update(.TextDelta(text))
                 },
                 .Request { id, method } => {
                     reply_cancelled(mut st, id, method)
                     continue
                 },
-                .Failure { id: error_id, code } => {
+                .Failure { id: error_id, code, message } => {
                     if error_id != st.run.prompt_id { continue }
                     stop_failed(mut st)
-                    if code == AUTH_ERROR_CODE { return .AuthRequired }
-                    return .Failed
+                    let err_code = if code == AUTH_ERROR_CODE { "harness_auth_required" } else { "harness_failed" }
+                    let detail = host_blood.agents.providers.pi.pi_diagnostic_text(message)
+                    return .Update(.Failed { code: err_code, message: detail })
                 },
                 .Response(reply) => {
                     if reply.id != st.run.prompt_id { continue }
-                    if reply.stop_reason != "end_turn" {
+                    if reply.stop_reason != "end_turn" && reply.stop_reason != "max_tokens" && reply.stop_reason != "" {
                         stop_failed(mut st)
-                        return .Failed
+                        return .Update(.Failed { code: "harness_failed", message: "provider stopped: ${reply.stop_reason}" })
                     }
                     stop_completed(mut st)
                     return .Update(.Completed)
@@ -865,7 +857,8 @@ priv fn parse_line(line: str) -> Option<Frame> {
     let .Some(id) = host_blood.util.json_opt_u64(cursor, "id") else { return .None }
     if host_blood.util.json_field(cursor, "error") is .Some(error) {
         let code = peek_i64(error, "code") ?? -32603
-        return .Some(.Failure { id, code })
+        let message = host_blood.util.json_opt_str(error, "message") ?? ""
+        return .Some(.Failure { id, code, message })
     }
     let .Some(result) = host_blood.util.json_field(cursor, "result") else { return .None }
     .Some(.Response(ResponseFrame {
@@ -904,8 +897,8 @@ priv fn await_reply(mut st: VibeState, id: u64, wait_ms: u64) -> Reply needs { s
                     if reply.id == id { return .Response(reply) }
                     continue
                 },
-                .Failure { id: error_id, code } => {
-                    if error_id == id { return .Failure { code } }
+                .Failure { id: error_id, code, message } => {
+                    if error_id == id { return .Failure { code, message } }
                     continue
                 },
                 .Request { id: request_id, method } => {

@@ -62,6 +62,7 @@ test "vibe smoke (opt-in): fresh session streams text and completes" {
                     .ProviderCall { .. } => (),
                     .ToolRequest(_) => (),
                     .Usage(_) => (),
+                    .Failed { .. } => assert false,
                 }
                 reads += 1
             }

@@ -146,7 +146,19 @@ pub fn run_one(script: Script) -> RunReport needs { Runtime, Cancellation, std.s
             error_line: o.error_line,
             board_notice: o.board_notice,
         },
-        .Err(e) => RunReport { status: RuntimeError.status(e), result_json: "" },
+        .Err(e) => {
+            let status = RuntimeError.status(e)
+            let code = match e {
+                .Unavailable => "helper_unavailable",
+                .InvalidFrame => "invalid_frame",
+                .TimedOut => "timed_out",
+                .Cancelled => "cancelled",
+            }
+            RunReport {
+                status: status,
+                result_json: "{\"code\":\"${code}\"}",
+            }
+        },
     }
 }
 

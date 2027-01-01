@@ -388,7 +388,7 @@ test "verify codedb: reviewer provider binding grants only the Verify role tools
     assert body.contains("codedb.context")
     assert body.contains("codedb.symbol")
     assert body.contains("timeout_ms")
-    assert body.contains("30000")
+    assert body.contains("60000")
     assert !body.contains("workspace.write_text")
     assert !body.contains("manage_script")
     assert body.contains("bash")

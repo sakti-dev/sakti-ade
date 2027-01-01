@@ -16,6 +16,8 @@ pub enum AdapterError {
     AuthRequired,
     Failed,
     TimedOut,
+    InvalidRequest,
+    ReplyTooLarge,
 }
 
 /// Distinguishes per-step deltas (Pi), cumulative thread totals (Codex),
@@ -77,6 +79,7 @@ pub enum RunUpdate {
     ProviderCall { session_id: str, frame: str },
     ToolRequest(ProviderToolRequest),
     Usage(AdapterUsageSample),
+    Failed { code: str, message: str },
     Completed,
 }
 

@@ -89,8 +89,8 @@ pub fn limits_default() -> RuntimeLimits {
         timeout_ms: 60_000u64,
         memory_limit_bytes: 128u64 * 1024u64 * 1024u64,
         stack_limit_bytes: 512u64 * 1024u64,
-        max_total_calls: 128u64,
-        max_result_bytes: 4u64 * 1024u64 * 1024u64,
+        max_total_calls: 512u64,
+        max_result_bytes: 16u64 * 1024u64 * 1024u64,
     }
 }
 

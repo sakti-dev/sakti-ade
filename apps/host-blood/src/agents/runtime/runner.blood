@@ -1,7 +1,7 @@
 namespace host_blood.agents.runtime
 
-/// Hard byte cap enforced by `ReplyLimitMode.Fail`.
-pub const MAX_REPLY_BYTES: u64 = 32_768u64
+/// Safety byte cap enforced only when a caller explicitly requests `ReplyLimitMode.Fail`.
+pub const MAX_REPLY_BYTES: u64 = 16_777_216u64
 
 priv struct ReplyAcc {
     pub text: str
@@ -208,10 +208,11 @@ priv fn completed_outcome(
     }
 }
 
-priv fn failed_outcome(
+priv fn failed_outcome_with_detail(
     trace: TraceState,
     run_id: str,
     code: str,
+    detail: Option<str>,
     partial: str,
 ) -> AgentOutcome needs { std.sys.Clock } {
     .Failed {
@@ -219,7 +220,17 @@ priv fn failed_outcome(
         code: code.clone(),
         partial_text: partial.clone(),
         trace: trace.finalize(.Error { code: code.clone() }, partial.clone()),
+        detail: detail.clone(),
     }
+}
+
+priv fn failed_outcome(
+    trace: TraceState,
+    run_id: str,
+    code: str,
+    partial: str,
+) -> AgentOutcome needs { std.sys.Clock } {
+    failed_outcome_with_detail(trace, run_id, code, .None, partial)
 }
 
 priv fn max_frames_outcome(
@@ -287,6 +298,8 @@ pub fn adapter_error_code(error: host_blood.agents.AdapterError) -> str {
         .AuthRequired => "harness_auth_required",
         .Failed => "harness_failed",
         .TimedOut => "harness_timeout",
+        .InvalidRequest => "invalid_request",
+        .ReplyTooLarge => "reply_too_large",
     }
 }
 
@@ -568,7 +581,7 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
             error => return failed_outcome(trace, run_id, adapter_error_code(error), reply_acc.text.clone()),
         }
         if !(update is .Pending) {
-            if !(update is .Usage(_)) {
+            if !(update is .Usage(_)) && !(update is .TextDelta(_)) {
                 frames += 1u64
             }
             if cfg.idle_timeout && cfg.timeout_ns > 0u64 {
@@ -578,6 +591,10 @@ pub fn run_agent(spec: AgentSpec) -> AgentOutcome needs {
         match update {
             .Pending => (),
             .Usage(sample) => trace.record_usage(sample),
+            .Failed { code, message } => {
+                let detail: Option<str> = if message.is_empty() { .None } else { .Some(message) }
+                return failed_outcome_with_detail(trace, run_id, code, detail, reply_acc.text.clone())
+            },
             .Completed => return handle_completed(cfg, trace, run_id, reply_acc),
             .TextDelta(delta) => {
                 if handle_text_delta(cfg, trace, run_id, mut reply_acc, delta) is .Some(done) {
@@ -716,7 +733,7 @@ pub fn run_agent_tool_free(spec: AgentSpec) -> AgentOutcome needs {
             error => return failed_outcome(trace, run_id, adapter_error_code(error), reply_acc.text.clone()),
         }
         if !(update is .Pending) {
-            if !(update is .Usage(_)) {
+            if !(update is .Usage(_)) && !(update is .TextDelta(_)) {
                 frames += 1u64
             }
             if cfg.idle_timeout && cfg.timeout_ns > 0u64 {
@@ -726,6 +743,10 @@ pub fn run_agent_tool_free(spec: AgentSpec) -> AgentOutcome needs {
         match update {
             .Pending => (),
             .Usage(sample) => trace.record_usage(sample),
+            .Failed { code, message } => {
+                let detail: Option<str> = if message.is_empty() { .None } else { .Some(message) }
+                return failed_outcome_with_detail(trace, run_id, code, detail, reply_acc.text.clone())
+            },
             .Completed => return handle_completed(cfg, trace, run_id, reply_acc),
             .TextDelta(delta) => {
                 if handle_text_delta(cfg, trace, run_id, mut reply_acc, delta) is .Some(done) {

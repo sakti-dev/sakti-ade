@@ -26,7 +26,7 @@ pub fn workspace_documents() -> Vec<ToolDeclaration> {
     out.push(ws_doc(WsDocSpec {
         name: "read",
         summary: "Read a page of text or identify binary data.",
-        guideline: "Supports relative worktree paths and read-only absolute paths (including external reference dirs and supporting files from <skill_files> returned by skill.read). Offsets are 1-based; each page is at most 64 KiB. Slice large files with offset and limit.",
+        guideline: "Supports relative worktree paths and read-only absolute paths (including external reference dirs and supporting files from <skill_files> returned by skill.read). Offsets are 1-based; each page is at most 50 KiB / 2000 lines. Slice large files with offset and limit.",
         example: "{path:'README.md'}",
         input_schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"format\":{\"type\":\"string\",\"enum\":[\"anchored\",\"raw\"]},\"project\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}",
         output_schema: "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"binary\":{\"type\":\"boolean\"},\"bytes\":{\"type\":\"integer\"},\"mime_hint\":{\"type\":\"string\"}},\"required\":[\"path\",\"binary\",\"bytes\",\"mime_hint\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"},\"total_lines\":{\"type\":\"integer\"},\"truncated\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\",\"start_line\",\"end_line\",\"total_lines\",\"truncated\"],\"additionalProperties\":false}]}",

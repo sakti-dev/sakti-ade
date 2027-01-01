@@ -228,7 +228,9 @@ pub fn AgentBuilder.build(move b: AgentBuilder) -> AgentSpec fails { BuildError 
 
     let turn_timeout_ms: Option<u64> = match b.policy.timeout {
         .TotalMs(ms) => .Some(ms),
-        .IdleMs(ms) => .Some(ms),
+        // Idle deadlines are refreshed in `run_agent` on every adapter update;
+        // never pin them as a fixed wall-clock adapter `turn_timeout_ms`.
+        .IdleMs(_) => .None,
     }
 
     AgentSpec {

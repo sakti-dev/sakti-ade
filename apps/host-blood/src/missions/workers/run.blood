@@ -19,7 +19,7 @@ pub struct RunConfig {
 }
 
 /// Rust's Worker RPC refreshes this deadline when it waits for another frame.
-priv const WORKER_IDLE_NS: u64 = 55_000_000_000u64
+priv const WORKER_IDLE_NS: u64 = 900_000_000_000u64
 priv const WORKER_MAX_FRAMES: u64 = 8192u64
 
 /// One bounded read from the provider stream.
@@ -618,8 +618,8 @@ priv fn worker_exchange(
         policy: host_blood.agents.runtime.LoopPolicy {
             timeout: host_blood.agents.runtime.TimeoutMode.IdleMs(WORKER_IDLE_NS / 1_000_000u64),
             reset_ledger_deadline_per_call: true,
-            max_frames: .Some(WORKER_MAX_FRAMES),
-            reply_limit: .Some(host_blood.agents.runtime.ReplyLimitMode.Fail { code: "reply_too_large" }),
+            max_frames: .None,
+            reply_limit: .None,
             codemode_policy: host_blood.agents.runtime.CodeModePolicy.Fail { code: "harness_failed" },
             tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Allow,
             poll_wait_ms: READ_WAIT_MS,

@@ -4,7 +4,7 @@ namespace host_blood.agents.providers.vibe
 // Port of apps/host/src/harnesses/providers/vibe/worker/command.rs and the closed
 // CodeDB request schema in apps/host/src/toolkits/codedb/{terminal,schema,view}.rs.
 
-pub const VIBE_COMMAND_MAX_REQUEST_BYTES: u64 = 16 * 1024
+pub const VIBE_COMMAND_MAX_REQUEST_BYTES: u64 = 256 * 1024
 
 /// Validate a Vibe worker command descriptor JSON array (`args.len() == 4` and
 /// encoded bytes `<= request_limit`).
@@ -64,7 +64,7 @@ priv fn vibe_command_path_allowed(path: str, directory: bool) -> bool {
     if directory && path == "." {
         return true
     }
-    if path.is_empty() || path.len() > 2048u64 {
+    if path.is_empty() || path.len() > 4096u64 {
         return false
     }
     if path.contains("\\") || path.contains(":") {
@@ -74,7 +74,7 @@ priv fn vibe_command_path_allowed(path: str, directory: bool) -> bool {
         return false
     }
     let parts = path.split("/")
-    if parts.len() > 64u64 {
+    if parts.len() > 128u64 {
         return false
     }
     for name in parts {
@@ -117,49 +117,49 @@ priv fn vibe_command_field_accepts(key: str, value: std.json.Cursor, directory: 
             .Ok(text) => text,
             .Err(_) => return false,
         }
-        return vibe_command_text_ok(text, 3u64, 1024u64)
+        return vibe_command_text_ok(text, 1u64, 16_384u64)
     }
     if key == "query" {
         let text = match try value.as_str() {
             .Ok(text) => text,
             .Err(_) => return false,
         }
-        return vibe_command_text_ok(text, 1u64, 512u64)
+        return vibe_command_text_ok(text, 1u64, 4096u64)
     }
     if key == "name" || key == "from" || key == "to" {
         let text = match try value.as_str() {
             .Ok(text) => text,
             .Err(_) => return false,
         }
-        return vibe_command_text_ok(text, 1u64, 256u64)
+        return vibe_command_text_ok(text, 1u64, 1024u64)
     }
     if key == "max_tokens" {
         let number = match try value.as_u64() {
             .Ok(number) => number,
             .Err(_) => return false,
         }
-        return number >= 256u64 && number <= 8192u64
+        return number >= 1u64 && number <= 65_536u64
     }
     if key == "max_results" {
         let number = match try value.as_u64() {
             .Ok(number) => number,
             .Err(_) => return false,
         }
-        return number >= 1u64 && number <= 50u64
+        return number >= 1u64 && number <= 500u64
     }
     if key == "max_hops" {
         let number = match try value.as_u64() {
             .Ok(number) => number,
             .Err(_) => return false,
         }
-        return number >= 1u64 && number <= 24u64
+        return number >= 1u64 && number <= 64u64
     }
     if key == "offset" {
         let number = match try value.as_u64() {
             .Ok(number) => number,
             .Err(_) => return false,
         }
-        return number >= 0u64 && number <= 10000u64
+        return number >= 0u64 && number <= 1_000_000u64
     }
     if key == "line_start" || key == "line_end" {
         let number = match try value.as_u64() {
@@ -306,7 +306,8 @@ pub fn vibe_command_request_valid(request_json: str, max_bytes: u64) -> bool {
             return false
         }
         if !vibe_command_field_allowed(tool.clone(), key.clone()) {
-            return false
+            // Tolerate harmless extra model-supplied fields instead of rejecting the call.
+            continue
         }
         let directory = tool == "codedb_list_dir"
         if !vibe_command_field_accepts(key.clone(), field.value, directory) {

@@ -55,7 +55,7 @@ test "vibe codedb builds stdio registration safely and keeps pin allowlist close
 }
 
 test "vibe command validates descriptor bounds, socket path length and strict request schema" {
-    assert VIBE_COMMAND_MAX_REQUEST_BYTES == 16u64 * 1024u64
+    assert VIBE_COMMAND_MAX_REQUEST_BYTES == 256u64 * 1024u64
     let desc = vibe_command_descriptor_valid(["a", "b", "c", "d"], 1024u64)
     assert desc == .Some("[\"a\",\"b\",\"c\",\"d\"]")
     assert vibe_command_descriptor_valid(["a", "b", "c"], 1024u64) is .None

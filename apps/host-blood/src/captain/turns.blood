@@ -343,6 +343,12 @@ pub fn apply_update(mut run: Run, update: host_blood.agents.RunUpdate) -> Step n
         .Usage(_) => .Pending,
         .ProviderCall { .. } => finish_step(run, Terminal.Failed { code: .HarnessFailed, project_id: .None }),
         .ToolRequest(_) => finish_step(run, Terminal.Failed { code: .HarnessFailed, project_id: .None }),
+        .Failed { code, .. } => finish_step(run, Terminal.Failed { code: match code {
+            "harness_unavailable" => .HarnessUnavailable,
+            "harness_auth_required" => .HarnessAuthRequired,
+            "harness_timeout" => .HarnessTimeout,
+            _ => .HarnessFailed,
+        }, project_id: .None }),
         .TextDelta(delta) => save_delta(mut run, delta),
         .Completed => finish_step(run, Terminal.Completed),
     }
@@ -490,7 +496,7 @@ priv fn adapter_failure(error: host_blood.agents.AdapterError) -> Terminal {
     match error {
         .Unavailable => .Failed { code: .HarnessUnavailable, project_id: .None },
         .AuthRequired => .Failed { code: .HarnessAuthRequired, project_id: .None },
-        .Failed => .Failed { code: .HarnessFailed, project_id: .None },
+        .Failed | .InvalidRequest | .ReplyTooLarge => .Failed { code: .HarnessFailed, project_id: .None },
         .TimedOut => .Failed { code: .HarnessTimeout, project_id: .None },
     }
 }

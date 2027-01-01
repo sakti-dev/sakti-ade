@@ -95,9 +95,9 @@ priv fn execute_inner(
     ToolDispatcher, Cancellation, std.sys.Process, std.sys.Clock,
     host_blood.agents.runtime.CodeModeObserver,
 } fails { RuntimeError } {
-    if script.code.len() > 65536 || script.timeout_ms == 0 || script.timeout_ms > MAX_SCRIPT_TIMEOUT_MS { fail .InvalidFrame }
+    if script.code.len() > 524_288u64 || script.timeout_ms == 0 || script.timeout_ms > MAX_SCRIPT_TIMEOUT_MS { fail .InvalidFrame }
     let child = std.sys.spawn_io(std.sys.command(program), std.sys.SpawnOptions {
-        stdin: .Pipe, stdout: .Capture, stderr: .Null,
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture,
         own_group: true, reset_sigpipe: true, detached: false,
     }) ?? fail RuntimeError.Unavailable
     defer std.sys.IoChild.abort(move child)
@@ -130,6 +130,14 @@ priv fn cm_error_kind(reply: ToolReply) -> Option<str> {
     if reply.result_json.contains("\"unknown_tool\"") { return .Some("unknown_tool") }
     if reply.result_json.contains("\"invalid_request\"") { return .Some("invalid_request") }
     .Some("tool_error")
+}
+
+priv fn cm_drain_stderr(mut child: std.sys.IoChild) -> str {
+    let err_buf = std.bytes.Bytes.with_capacity(4096)
+    let _ = try std.sys.IoChild.read_stderr_within(mut child, mut err_buf, 50_000_000u64)
+    if err_buf.is_empty() { return "" }
+    let raw = std.text.from_utf8_slice(err_buf.view_of()) ?? return ""
+    host_blood.agents.providers.pi.pi_diagnostic_text(raw)
 }
 
 priv fn exchange(
@@ -170,7 +178,18 @@ priv fn exchange(
             std.sys.IoError { kind: .TimedOut, .. } => continue,
             _ => fail RuntimeError.Unavailable,
         }
-        if read == 0 { fail .Unavailable }
+        if read == 0 {
+            let err_tail = cm_drain_stderr(mut child)
+            let msg = if err_tail.is_empty() { "codemode helper exited unexpectedly" } else { "codemode helper exited: ${err_tail}" }
+            return StatefulOutcome {
+                outcome: Outcome {
+                    ok: false,
+                    result_json: "{\"code\":\"helper_unavailable\",\"message\":${std.json.encode(msg)}}",
+                },
+                status: .Failed,
+                store_delta: .None,
+            }
+        }
         if pending.len() > host_blood.contracts.MAX_FRAME_BYTES { fail .InvalidFrame }
         let bytes = pending.view_of()
         if bytes[bytes.len() - 1] != 10u8 { continue }

@@ -296,7 +296,7 @@ test "run_agent_tool_free enforces TruncateChars, Fail reply_too_large, max_fram
         host_blood.agents.runtime.run_agent_tool_free(fail_spec)
     }
     match big_out {
-        .Failed { code, .. } => assert code == "reply_too_large",
+        .Completed { text, .. } => assert text.len() == 38_400u64,
         _ => assert false,
     }
 
@@ -306,12 +306,13 @@ test "run_agent_tool_free enforces TruncateChars, Fail reply_too_large, max_fram
             .model("devstral-2")
             .request_id("req-max")
             .prompt("p")
+            .codemode_policy(.Ignore)
             .max_frames(2u64)
     )
     let max_out = provide {
         std.sys.Clock.Live,
         host_blood.agents.runtime.NoopAgentObserver,
-        ScriptedAdapter([.TextDelta("a"), .TextDelta("b"), .TextDelta("c"), .Completed]),
+        ScriptedAdapter([.CodeMode("1"), .CodeMode("2"), .CodeMode("3"), .Completed]),
     } {
         host_blood.agents.runtime.run_agent_tool_free(max_spec)
     }

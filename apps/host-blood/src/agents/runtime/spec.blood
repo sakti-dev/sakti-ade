@@ -97,5 +97,5 @@ pub enum AgentOutcome {
     Stale { run_id: str, partial_text: str, trace: Option<eval_trace.EvalTrace> },
     Unavailable { run_id: str, partial_text: str, trace: Option<eval_trace.EvalTrace> },
     TimedOut { run_id: str, partial_text: str, trace: Option<eval_trace.EvalTrace> },
-    Failed { run_id: str, code: str, partial_text: str, trace: Option<eval_trace.EvalTrace> },
+    Failed { run_id: str, code: str, partial_text: str, trace: Option<eval_trace.EvalTrace>, detail: Option<str> = .None },
 }

@@ -1,9 +1,9 @@
 namespace host_blood.agents.providers.pi
 
-pub const PI_RPC_FRAME_BYTES: u64 = 1024 * 1024
+pub const PI_RPC_FRAME_BYTES: u64 = 16 * 1024 * 1024
 pub const PI_RPC_MAX_FRAMES: u64 = 16384
 pub const PI_RPC_MAX_BYTES: u64 = 16 * PI_RPC_FRAME_BYTES
-priv const PI_DIAGNOSTIC_LIMIT: u64 = 1024
+priv const PI_DIAGNOSTIC_LIMIT: u64 = 4096
 priv const PI_RETRY_COUNT_MAX: u64 = 512
 
 /// Counts bytes from one Pi subprocess, including newline delimiters.
@@ -36,19 +36,15 @@ pub struct PiRetryInfo {
     pub delay_ms: Option<u64>,
 }
 
-/// Accounts for a complete incoming frame. The streaming reader must also
-/// enforce the frame limit while accumulating a line without a delimiter.
+/// Accounts for a complete incoming frame without killing long-lived sessions
+/// on a lifetime cumulative frame/byte cap. Only per-frame size is enforced.
 pub fn account_pi_rpc_frame(budget: PiRpcBudget, payload_bytes: u64) -> PiRpcBudget fails { PiRpcWireError } {
-    if payload_bytes > PI_RPC_FRAME_BYTES || budget.frames >= PI_RPC_MAX_FRAMES {
-        fail .ReplyTooLarge
-    }
-    let frame_bytes = payload_bytes + 1u64
-    if budget.bytes > PI_RPC_MAX_BYTES - frame_bytes {
+    if payload_bytes > PI_RPC_FRAME_BYTES {
         fail .ReplyTooLarge
     }
     PiRpcBudget {
         frames: budget.frames + 1u64,
-        bytes: budget.bytes + frame_bytes,
+        bytes: budget.bytes + payload_bytes + 1u64,
     }
 }
 

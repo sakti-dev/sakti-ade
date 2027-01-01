@@ -11,7 +11,7 @@ namespace host_blood.toolkits.workspace
 // `.gitignore` handling, and refusal of symlinks and hardlinks as read targets.
 
 /// One page of `read` text output, in bytes.
-pub const SCAN_READ_PAGE_BYTES: u64 = 65_536u64
+pub const SCAN_READ_PAGE_BYTES: u64 = 51_200u64
 
 /// Default line limit for `read`.
 pub const SCAN_READ_DEFAULT_LIMIT: u64 = 2_000u64

@@ -619,10 +619,10 @@ priv fn mv_review_turn(
         role: host_blood.agents.runtime.AgentRole.Verify,
         request: request.clone(),
         policy: host_blood.agents.runtime.LoopPolicy {
-            timeout: host_blood.agents.runtime.TimeoutMode.TotalMs(REVIEW_BUDGET_NS / 1_000_000u64),
-            reset_ledger_deadline_per_call: false,
+            timeout: host_blood.agents.runtime.TimeoutMode.IdleMs(REVIEW_BUDGET_NS / 1_000_000u64),
+            reset_ledger_deadline_per_call: true,
             max_frames: .None,
-            reply_limit: .Some(host_blood.agents.runtime.ReplyLimitMode.Fail { code: "reply_too_large" }),
+            reply_limit: .None,
             codemode_policy: host_blood.agents.runtime.CodeModePolicy.Fail { code: "tool_not_permitted" },
             tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Fail { code: "tool_not_permitted" },
             poll_wait_ms: READ_WAIT_MS,
@@ -644,7 +644,7 @@ priv fn mv_review_turn(
 }
 
 
-priv const MV_REVIEW_GRANT_TIMEOUT_MS: u64 = 30_000u64
+priv const MV_REVIEW_GRANT_TIMEOUT_MS: u64 = 900_000u64
 
 priv const MV_REVIEW_TOOL_FREE_NOTE: str = "\n\nNo tools are bound for this turn. Do not call tools."
 
@@ -708,10 +708,10 @@ priv fn mv_review_turn_tools(
         grant: .Some(grant),
         binding: scope.attempt_id.clone(),
         policy: host_blood.agents.runtime.LoopPolicy {
-            timeout: host_blood.agents.runtime.TimeoutMode.TotalMs(REVIEW_BUDGET_NS / 1_000_000u64),
-            reset_ledger_deadline_per_call: false,
+            timeout: host_blood.agents.runtime.TimeoutMode.IdleMs(REVIEW_BUDGET_NS / 1_000_000u64),
+            reset_ledger_deadline_per_call: true,
             max_frames: .None,
-            reply_limit: .Some(host_blood.agents.runtime.ReplyLimitMode.Fail { code: "reply_too_large" }),
+            reply_limit: .None,
             codemode_policy: host_blood.agents.runtime.CodeModePolicy.Fail { code: "tool_not_permitted" },
             tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Allow,
             poll_wait_ms: READ_WAIT_MS,

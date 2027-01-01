@@ -34,13 +34,13 @@ namespace host_blood.missions.verify
 /// An adapter failure, a provider exit, or the turn deadline is a blocker too.
 ///
 /// The integration coordinator runs approved checks before invoking the reviewer.
-priv const REVIEW_BUDGET_NS: u64 = 30000000000u64
+priv const REVIEW_BUDGET_NS: u64 = 900_000_000_000u64
 
 /// One bounded read from the provider stream.
 priv const READ_WAIT_MS: u64 = 100u64
 
 /// The most reply text one reviewer turn may accumulate.
-priv const REPLY_LIMIT: u64 = 32768u64
+priv const REPLY_LIMIT: u64 = 16_777_216u64
 
 /// The most findings one `changes_requested` verdict may carry.
 priv const FINDINGS_LIMIT: u64 = 64u64
@@ -178,7 +178,7 @@ pub fn single_review_pin(input: Input, target_branch: str) -> Option<host_blood.
 }
 
 /// The Verify turn grants read-only tools over the combined candidate.
-priv const REVIEW_TOOL_TIMEOUT_MS: u64 = 30_000u64
+priv const REVIEW_TOOL_TIMEOUT_MS: u64 = 900_000u64
 
 priv const REVIEW_TOOL_FREE_NOTE: str = "\n\nNo tools are bound for this turn. Do not call tools."
 
@@ -230,11 +230,8 @@ priv fn review_trace_close(
     host_blood.conversations.close_raw_trace(path, operation, true, "Provider turn completed")
 }
 
-/// Keep the reviewer's established adapter-failure blocker code.
+/// Preserve the specific failure code from the runner instead of collapsing to `harness_failed`.
 priv fn review_failure_code(code: str) -> str {
-    if code == "harness_unavailable" || code == "harness_auth_required" || code == "harness_timeout" {
-        return "harness_failed"
-    }
     code.clone()
 }
 
@@ -299,10 +296,10 @@ priv fn review_turn(input: Input) -> Verdict needs { host_blood.agents.Adapter, 
         role: host_blood.agents.runtime.AgentRole.Verify,
         request: request.clone(),
         policy: host_blood.agents.runtime.LoopPolicy {
-            timeout: host_blood.agents.runtime.TimeoutMode.TotalMs(REVIEW_BUDGET_NS / 1_000_000u64),
-            reset_ledger_deadline_per_call: false,
+            timeout: host_blood.agents.runtime.TimeoutMode.IdleMs(REVIEW_BUDGET_NS / 1_000_000u64),
+            reset_ledger_deadline_per_call: true,
             max_frames: .None,
-            reply_limit: .Some(host_blood.agents.runtime.ReplyLimitMode.Fail { code: "reply_too_large" }),
+            reply_limit: .None,
             codemode_policy: host_blood.agents.runtime.CodeModePolicy.Fail { code: "tool_not_permitted" },
             tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Fail { code: "tool_not_permitted" },
             poll_wait_ms: READ_WAIT_MS,
@@ -370,10 +367,10 @@ priv fn review_turn_tools(
         grant: .Some(grant),
         binding: scope.attempt_id.clone(),
         policy: host_blood.agents.runtime.LoopPolicy {
-            timeout: host_blood.agents.runtime.TimeoutMode.TotalMs(REVIEW_BUDGET_NS / 1_000_000u64),
-            reset_ledger_deadline_per_call: false,
+            timeout: host_blood.agents.runtime.TimeoutMode.IdleMs(REVIEW_BUDGET_NS / 1_000_000u64),
+            reset_ledger_deadline_per_call: true,
             max_frames: .None,
-            reply_limit: .Some(host_blood.agents.runtime.ReplyLimitMode.Fail { code: "reply_too_large" }),
+            reply_limit: .None,
             codemode_policy: host_blood.agents.runtime.CodeModePolicy.Fail { code: "tool_not_permitted" },
             tool_call_policy: host_blood.agents.runtime.ToolCallPolicy.Allow,
             poll_wait_ms: READ_WAIT_MS,
