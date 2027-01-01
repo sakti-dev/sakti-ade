@@ -1201,8 +1201,8 @@ priv fn mode_steps(
 ) -> Vec<host_blood.missions.specify.OrchestrationStep> {
     let raw = match mode {
         "seq" => modes.seq.steps,
-        "dag" => modes.dag.steps,
-        "max" => modes.max.steps,
+        "dag" => match modes.dag { .Some(plan) => plan.steps, .None => [] },
+        "max" => match modes.max { .Some(plan) => plan.steps, .None => [] },
         _ => [],
     }
     let out: Vec<host_blood.missions.specify.OrchestrationStep> = []
@@ -1261,14 +1261,23 @@ priv fn normalize_modes(
     modes: host_blood.missions.specify.OrchestrationModes,
 ) -> host_blood.missions.specify.OrchestrationModes {
     let seq_steps = mode_steps(modes.clone(), "seq")
-    let dag_steps = mode_steps(modes.clone(), "dag")
-    let max_steps = mode_steps(modes.clone(), "max")
+    let dag_plan: Option<host_blood.missions.specify.ParallelPlan> = if modes.dag.is_some() {
+        .Some(host_blood.missions.specify.ParallelPlan { steps: mode_steps(modes.clone(), "dag") })
+    } else {
+        .None
+    }
+    let max_plan: Option<host_blood.missions.specify.ParallelPlan> = if modes.max.is_some() {
+        .Some(host_blood.missions.specify.ParallelPlan { steps: mode_steps(modes.clone(), "max") })
+    } else {
+        .None
+    }
     let seq_builder = modes.seq.builder.clone()
     seq_builder.agent_id = normalize_worker_id(seq_builder.agent_id)
     host_blood.missions.specify.OrchestrationModes {
         seq: host_blood.missions.specify.SequentialPlan { builder: seq_builder, steps: seq_steps },
-        dag: host_blood.missions.specify.ParallelPlan { steps: dag_steps },
-        max: host_blood.missions.specify.ParallelPlan { steps: max_steps },
+        dag: dag_plan,
+        max: max_plan,
+        omitted_reasons: modes.omitted_reasons.clone(),
         coverage: modes.coverage.clone(),
     }
 }
@@ -1439,6 +1448,14 @@ pub fn validate_dag_request(req: ValidateDagRequest) -> ValidateDagResponse {
             let .Some(sub) = extract_submit_orchestration(req.final_text) else {
                 return dag_err("valid_orchestration:${params.mode}", 0.0, "missing SubmitOrchestration json")
             }
+            let mode_present = match params.mode {
+                "dag" => sub.modes.dag.is_some(),
+                "max" => sub.modes.max.is_some(),
+                _ => true,
+            }
+            if !mode_present {
+                return dag_err("dag_parallelism_quality:${params.mode}", 0.0, "mode_omitted:${params.mode}")
+            }
             let steps = mode_steps(sub.modes, params.mode.clone())
             if params.mode == "seq" {
                 match host_blood.missions.specify.validate_seq_steps(steps) {
@@ -1462,6 +1479,14 @@ pub fn validate_dag_request(req: ValidateDagRequest) -> ValidateDagResponse {
             }
             if params.mode == "seq" {
                 return dag_ok("no_cycles:seq", 1.0, "sequential mode is acyclic")
+            }
+            let mode_present = match params.mode {
+                "dag" => sub.modes.dag.is_some(),
+                "max" => sub.modes.max.is_some(),
+                _ => true,
+            }
+            if !mode_present {
+                return dag_err("dag_parallelism_quality:${params.mode}", 0.0, "mode_omitted:${params.mode}")
             }
             let steps = mode_steps(sub.modes, params.mode.clone())
             match host_blood.missions.specify.validate_parallel_steps(steps, params.projects, params.mode == "max") {
@@ -1495,13 +1520,16 @@ pub fn validate_dag_request(req: ValidateDagRequest) -> ValidateDagResponse {
                     .Err(err) => return dag_err("covers_deliverables:${params.mode}", 0.0, err),
                 }
             }
-            let mode_cov = match params.mode {
-                "seq" => coverage_all.seq,
+            let mode_cov: Option<Map<str, Vec<str>>> = match params.mode {
+                "seq" => .Some(coverage_all.seq),
                 "dag" => coverage_all.dag,
                 "max" => coverage_all.max,
-                _ => Map.new(),
+                _ => .None,
             }
-            match host_blood.missions.specify.validate_mode_coverage(params.mode.clone(), steps, anc, mode_cov, deliverables) {
+            let .Some(mode_cov_map) = mode_cov else {
+                return dag_err("covers_deliverables:${params.mode}", 0.0, "mode_omitted_or_coverage_missing")
+            }
+            match host_blood.missions.specify.validate_mode_coverage(params.mode.clone(), steps, anc, mode_cov_map, deliverables) {
                 .None => dag_ok("covers_deliverables:${params.mode}", 1.0, "all deliverables covered"),
                 .Some(issue) => dag_err("covers_deliverables:${params.mode}", 0.0, issue.error),
             }
@@ -1519,6 +1547,14 @@ pub fn validate_dag_request(req: ValidateDagRequest) -> ValidateDagResponse {
             }
             let .Some(sub) = extract_submit_orchestration(req.final_text) else {
                 return dag_ok("disjoint_parallel_scopes:${params.mode}", 1.0, "no orchestration preview paired with launch")
+            }
+            let mode_present = match params.mode {
+                "dag" => sub.modes.dag.is_some(),
+                "max" => sub.modes.max.is_some(),
+                _ => true,
+            }
+            if !mode_present {
+                return dag_err("dag_parallelism_quality:${params.mode}", 0.0, "mode_omitted:${params.mode}")
             }
             let steps = mode_steps(sub.modes, params.mode.clone())
             let anc = match host_blood.missions.specify.validate_parallel_steps(steps.clone(), params.projects, params.mode == "max") {
@@ -1554,8 +1590,13 @@ pub fn validate_dag_request(req: ValidateDagRequest) -> ValidateDagResponse {
                 params.deliverable_ids, params.deliverable_projects, params.deliverable_requires,
             )
             let normalized = normalize_modes(sub.modes)
-            match host_blood.missions.specify.validate_orchestration_preview(normalized, params.projects, deliverables) {
-                .None => dag_ok("valid_submission_all_modes", 1.0, "all modes valid at revision ${sub.revision}"),
+            match host_blood.missions.specify.validate_orchestration_preview(normalized.clone(), params.projects, deliverables) {
+                .None => {
+                    let included = "seq"
+                    if normalized.dag.is_some() { included = "${included},dag" }
+                    if normalized.max.is_some() { included = "${included},max" }
+                    dag_ok("valid_submission_all_modes", 1.0, "modes valid (${included}) at revision ${sub.revision}")
+                },
                 .Some(issue) => {
                     let prefix = match issue.mode {
                         .Some(m) => "${m}:",
@@ -1572,6 +1613,14 @@ pub fn validate_dag_request(req: ValidateDagRequest) -> ValidateDagResponse {
             }
             let .Some(sub) = extract_submit_orchestration(req.final_text) else {
                 return dag_err("dag_parallelism_quality:${params.mode}", 0.0, "missing SubmitOrchestration json")
+            }
+            let mode_present = match params.mode {
+                "dag" => sub.modes.dag.is_some(),
+                "max" => sub.modes.max.is_some(),
+                _ => true,
+            }
+            if !mode_present {
+                return dag_err("dag_parallelism_quality:${params.mode}", 0.0, "mode_omitted:${params.mode}")
             }
             let steps = mode_steps(sub.modes, params.mode.clone())
             let anc = match host_blood.missions.specify.validate_parallel_steps(steps.clone(), params.projects, params.mode == "max") {

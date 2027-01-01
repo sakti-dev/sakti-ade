@@ -9,8 +9,12 @@ pub struct SubmitOrchestration {
 @derive(std.Json, Eq)
 pub struct OrchestrationModes {
     pub seq: SequentialPlan,
-    pub dag: ParallelPlan,
-    pub max: ParallelPlan,
+    @std.Json(omit_empty)
+    pub dag: Option<ParallelPlan> = .None,
+    @std.Json(omit_empty)
+    pub max: Option<ParallelPlan> = .None,
+    @std.Json(omit_empty)
+    pub omitted_reasons: Option<Map<str, str>> = .None,
     @std.Json(omit_empty)
     pub coverage: Option<OrchestrationCoverage> = .None,
 }
@@ -18,8 +22,10 @@ pub struct OrchestrationModes {
 @derive(std.Json, Eq)
 pub struct OrchestrationCoverage {
     pub seq: Map<str, Vec<str>>,
-    pub dag: Map<str, Vec<str>>,
-    pub max: Map<str, Vec<str>>,
+    @std.Json(omit_empty)
+    pub dag: Option<Map<str, Vec<str>>> = .None,
+    @std.Json(omit_empty)
+    pub max: Option<Map<str, Vec<str>>> = .None,
 }
 
 @derive(std.Json, Eq)
@@ -321,27 +327,93 @@ priv fn preview_coverage(
     .None
 }
 
+priv fn preview_omitted_reasons(modes: OrchestrationModes) -> Option<str> {
+    let dag_present = modes.dag.is_some()
+    let max_present = modes.max.is_some()
+    if modes.omitted_reasons.clone() is .Some(reasons) {
+        for key in reasons.keys_view() {
+            let valid_key = match key {
+                "dag" => !dag_present,
+                "max" => !max_present,
+                _ => false,
+            }
+            if !valid_key { return .Some("invalid_omitted_reason") }
+            let val = reasons.lookup(key.clone()).unwrap_or("")
+            if val.trim().is_empty() || val.len() > 512u64 {
+                return .Some("invalid_omitted_reason")
+            }
+        }
+    }
+    if !dag_present {
+        let reason = match modes.omitted_reasons.clone() {
+            .Some(reasons) => reasons.lookup("dag").unwrap_or(""),
+            .None => "",
+        }
+        if reason.trim().is_empty() || reason.len() > 512u64 {
+            return .Some("omitted_reason_required")
+        }
+    }
+    if !max_present {
+        let reason = match modes.omitted_reasons.clone() {
+            .Some(reasons) => reasons.lookup("max").unwrap_or(""),
+            .None => "",
+        }
+        if reason.trim().is_empty() || reason.len() > 512u64 {
+            return .Some("omitted_reason_required")
+        }
+    }
+    .None
+}
+
 pub fn validate_orchestration_preview(
     modes: OrchestrationModes, projects: Vec<str>, deliverables: Vec<Deliverable>,
 ) -> Option<PreviewIssue> {
-    let seq = preview_nodes(modes.seq.steps)
-    let dag = preview_nodes(modes.dag.steps)
-    let max = preview_nodes(modes.max.steps)
+    let seq = preview_nodes(modes.seq.steps.clone())
     let seq_graph = preview_seq(seq.clone())
     if seq_graph.error.clone() is .Some(error) { return .Some(PreviewIssue { error }) }
-    let dag_graph = preview_parallel(dag.clone(), projects.clone(), false)
-    if dag_graph.error.clone() is .Some(error) { return .Some(PreviewIssue { error }) }
-    let max_graph = preview_parallel(max.clone(), projects, true)
-    if max_graph.error.clone() is .Some(error) { return .Some(PreviewIssue { error }) }
+    let dag_nodes: Vec<PreviewNode> = []
+    let dag_graph = PreviewGraph { ancestors: Map.new() }
+    if modes.dag.clone() is .Some(plan) {
+        dag_nodes = preview_nodes(plan.steps)
+        dag_graph = preview_parallel(dag_nodes.clone(), projects.clone(), false)
+        if dag_graph.error.clone() is .Some(error) { return .Some(PreviewIssue { error, mode: .Some("dag") }) }
+    }
+    let max_nodes: Vec<PreviewNode> = []
+    let max_graph = PreviewGraph { ancestors: Map.new() }
+    if modes.max.clone() is .Some(plan) {
+        max_nodes = preview_nodes(plan.steps)
+        max_graph = preview_parallel(max_nodes.clone(), projects, true)
+        if max_graph.error.clone() is .Some(error) { return .Some(PreviewIssue { error, mode: .Some("max") }) }
+    }
+    if preview_omitted_reasons(modes.clone()) is .Some(error) {
+        return .Some(PreviewIssue { error })
+    }
     let .Some(coverage) = modes.coverage else { return .Some(PreviewIssue { error: "coverage_required" }) }
     if deliverables.len() == 0u64 { return .Some(PreviewIssue { error: "deliverables_required" }) }
     if preview_coverage("seq", seq, seq_graph, coverage.seq, deliverables.clone()) is .Some(issue) {
         return .Some(issue)
     }
-    if preview_coverage("dag", dag, dag_graph, coverage.dag, deliverables.clone()) is .Some(issue) {
-        return .Some(issue)
+    if modes.dag.is_some() {
+        let .Some(dag_cov) = coverage.dag else {
+            return .Some(PreviewIssue { error: "coverage_required", mode: .Some("dag") })
+        }
+        if preview_coverage("dag", dag_nodes, dag_graph, dag_cov, deliverables.clone()) is .Some(issue) {
+            return .Some(issue)
+        }
+    } else if coverage.dag.is_some() {
+        return .Some(PreviewIssue { error: "coverage_unknown_step", mode: .Some("dag") })
     }
-    preview_coverage("max", max, max_graph, coverage.max, deliverables)
+    if modes.max.is_some() {
+        let .Some(max_cov) = coverage.max else {
+            return .Some(PreviewIssue { error: "coverage_required", mode: .Some("max") })
+        }
+        if preview_coverage("max", max_nodes, max_graph, max_cov, deliverables) is .Some(issue) {
+            return .Some(issue)
+        }
+    } else if coverage.max.is_some() {
+        return .Some(PreviewIssue { error: "coverage_unknown_step", mode: .Some("max") })
+    }
+    .None
 }
 
 /// Pure `pub` wrapper for evaluating sequential orchestration steps independently.
@@ -381,7 +453,9 @@ pub fn validate_mode_coverage(
 
 pub fn preview_agents(modes: OrchestrationModes) -> Vec<host_blood.contracts.Configuration> {
     let agents: Vec<host_blood.contracts.Configuration> = [modes.seq.builder.clone()]
-    let plans: Vec<Vec<OrchestrationStep>> = [modes.seq.steps.clone(), modes.dag.steps.clone(), modes.max.steps.clone()]
+    let plans: Vec<Vec<OrchestrationStep>> = [modes.seq.steps.clone()]
+    if modes.dag.clone() is .Some(plan) { plans.push(plan.steps) }
+    if modes.max.clone() is .Some(plan) { plans.push(plan.steps) }
     for steps in plans.view_of() {
         for step in steps.view_of() {
             match step {

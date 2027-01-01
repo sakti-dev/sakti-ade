@@ -647,11 +647,16 @@ function Panel(p: Props) {
     const approved = planApprovedMode();
     if (approved) return approved;
     const choice = planChoice();
-    return choice?.id === submission.submission_id ? choice.mode : "seq";
+    if (choice?.id === submission.submission_id) {
+      if (choice.mode === "seq" || submission.modes[choice.mode]) return choice.mode;
+    }
+    return "seq";
   };
   function choosePlanMode(mode: Mode) {
     const submission = plan();
-    if (submission) planChoice.set({ id: submission.submission_id, mode });
+    if (submission && (mode === "seq" || submission.modes[mode])) {
+      planChoice.set({ id: submission.submission_id, mode });
+    }
   }
   function planApprovalBlocker(): string | undefined {
     if (planStale() || planApproved()) return;

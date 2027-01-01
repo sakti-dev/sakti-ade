@@ -33,8 +33,9 @@ export interface PlanStep {
 
 export interface PlanModes {
   seq: { builder: AgentConfiguration; steps: PlanStep[] };
-  dag: { steps: PlanStep[] };
-  max: { steps: PlanStep[] };
+  dag?: { steps: PlanStep[] } | null;
+  max?: { steps: PlanStep[] } | null;
+  omitted_reasons?: Partial<Record<"dag" | "max", string>> | null;
 }
 
 /** GET /v1/missions/{id}/orchestration/submission, or null when nothing is submitted. */
@@ -176,6 +177,45 @@ function sequential(value: PlanStep[]): boolean {
   return deps.length === 0 || (deps.length === 1 && (deps[0] === last || deps[0] === "builder"));
 }
 
+function omittedReasons(
+  value: unknown,
+  dagPresent: boolean,
+  maxPresent: boolean,
+): boolean {
+  if (value !== undefined && value !== null) {
+    if (!record(value)) return false;
+    for (const [key, reason] of Object.entries(value)) {
+      if ((key !== "dag" && key !== "max") || !nonblank(reason, 512)) return false;
+      if (key === "dag" && dagPresent) return false;
+      if (key === "max" && maxPresent) return false;
+    }
+  }
+  const map = record(value) ? value : undefined;
+  if (!dagPresent && !nonblank(map?.dag, 512)) return false;
+  if (!maxPresent && !nonblank(map?.max, 512)) return false;
+  return true;
+}
+
+export function availableModes(submission: OrchestrationSubmission): Mode[] {
+  const out: Mode[] = ["seq"];
+  if (submission.modes.dag) out.push("dag");
+  if (submission.modes.max) out.push("max");
+  return out;
+}
+
+export function omittedModeEntries(
+  submission: OrchestrationSubmission,
+): { mode: "dag" | "max"; reason: string }[] {
+  const out: { mode: "dag" | "max"; reason: string }[] = [];
+  if (!submission.modes.dag && submission.modes.omitted_reasons?.dag) {
+    out.push({ mode: "dag", reason: submission.modes.omitted_reasons.dag });
+  }
+  if (!submission.modes.max && submission.modes.omitted_reasons?.max) {
+    out.push({ mode: "max", reason: submission.modes.omitted_reasons.max });
+  }
+  return out;
+}
+
 export function isSubmission(x: unknown): x is OrchestrationSubmission {
   if (
     !record(x) ||
@@ -190,14 +230,15 @@ export function isSubmission(x: unknown): x is OrchestrationSubmission {
     return false;
   if (!optional(x.max_blocker) && !nonblank(x.max_blocker, 128)) return false;
   const m = x.modes;
+  const dagPresent = m.dag !== undefined && m.dag !== null;
+  const maxPresent = m.max !== undefined && m.max !== null;
   return (
     record(m.seq) &&
     agentConfiguration(m.seq.builder) &&
     sequential(m.seq.steps as PlanStep[]) &&
-    record(m.dag) &&
-    workflow("dag", m.dag.steps as PlanStep[]) &&
-    record(m.max) &&
-    workflow("max", m.max.steps as PlanStep[])
+    (!dagPresent || (record(m.dag) && workflow("dag", m.dag.steps as PlanStep[]))) &&
+    (!maxPresent || (record(m.max) && workflow("max", m.max.steps as PlanStep[]))) &&
+    omittedReasons(m.omitted_reasons, dagPresent, maxPresent)
   );
 }
 
@@ -254,7 +295,9 @@ export function planNodes(submission: OrchestrationSubmission, mode: Mode): Plan
       { ...planStep(verify), depends_on: ["builder"] },
     ];
   }
-  return submission.modes[mode].steps
+  const plan = submission.modes[mode];
+  if (!plan) return [];
+  return plan.steps
     .filter((item) => item.kind !== "todo")
     .map((item) => planStep(item));
 }

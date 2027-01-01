@@ -1,14 +1,5 @@
 namespace eval_trace
 
-priv const PROMPT_PREVIEW_BYTES: u64 = 160u64
-priv const ARGS_PREVIEW_BYTES: u64 = 160u64
-priv const OUTPUT_PREVIEW_BYTES: u64 = 200u64
-priv const QUERY_PREVIEW_BYTES: u64 = 120u64
-priv const SCRIPT_PREVIEW_BYTES: u64 = 160u64
-priv const CONSOLE_PREVIEW_BYTES: u64 = 160u64
-priv const PATH_PREVIEW_BYTES: u64 = 160u64
-priv const NAME_PREVIEW_BYTES: u64 = 64u64
-priv const MAX_PREVIEW_NAMES: u64 = 8u64
 priv const MAX_SPAN_DEPTH: u64 = 64u64
 
 /// Tool-call status taxonomy plus Code Mode script outcomes.
@@ -108,20 +99,20 @@ pub fn format_trace(trace: EvalTrace) -> str {
                 seq, ts_ms, parent_span_id, role, provider, model, prompt, ..
             } => {
                 push_event_head(mut out, spans, seq, ts_ms, parent_span_id, role)
-                out.push("invoke provider=${provider} model=${model} prompt=\"${compact_preview(prompt, PROMPT_PREVIEW_BYTES)}\"")
+                out.push("invoke provider=${provider} model=${model} prompt=\"${escape_one_line(prompt)}\"")
             },
             .ToolCallEvent {
                 seq, ts_ms, parent_span_id, role, tool_name, source, status,
                 args_json, output_preview, duration_ms, ..
             } => {
                 push_event_head(mut out, spans, seq, ts_ms, parent_span_id, role)
-                out.push("tool ${tool_name} source=${tool_source_label(source)} status=${tool_status_label(status)} duration_ms=${duration_ms} args=\"${compact_preview(args_json, ARGS_PREVIEW_BYTES)}\" out=\"${compact_preview(output_preview, OUTPUT_PREVIEW_BYTES)}\"")
+                out.push("tool ${tool_name} source=${tool_source_label(source)} status=${tool_status_label(status)} duration_ms=${duration_ms} args=\"${escape_one_line(args_json)}\" out=\"${escape_one_line(output_preview)}\"")
             },
             .CodeModeSearch {
                 seq, ts_ms, parent_span_id, role, query, returned_tools, ..
             } => {
                 push_event_head(mut out, spans, seq, ts_ms, parent_span_id, role)
-                out.push("search query=\"${compact_preview(query, QUERY_PREVIEW_BYTES)}\" tools=[${preview_tool_names(returned_tools)}]")
+                out.push("search query=\"${escape_one_line(query)}\" tools=[${preview_tool_names(returned_tools)}]")
             },
             .CodeModeExec {
                 seq, ts_ms, parent_span_id, role, script, ok, error_kind,
@@ -134,14 +125,14 @@ pub fn format_trace(trace: EvalTrace) -> str {
                 } else {
                     out.push("failed")
                 }
-                out.push(" error_kind=${opt_label(error_kind)} error_line=${opt_u64(error_line)} duration_ms=${duration_ms} console=\"${compact_preview(console_preview, CONSOLE_PREVIEW_BYTES)}\" script=\"${compact_preview(script, SCRIPT_PREVIEW_BYTES)}\"")
+                out.push(" error_kind=${opt_label(error_kind)} error_line=${opt_u64(error_line)} duration_ms=${duration_ms} console=\"${escape_one_line(console_preview)}\" script=\"${escape_one_line(script)}\"")
             },
             .SkillEvent {
                 seq, ts_ms, parent_span_id, role, action, skill_name, path,
                 content_hash, ..
             } => {
                 push_event_head(mut out, spans, seq, ts_ms, parent_span_id, role)
-                out.push("skill ${skill_action_label(action)} name=${skill_name} path=\"${compact_preview(path, PATH_PREVIEW_BYTES)}\" hash=${content_hash}")
+                out.push("skill ${skill_action_label(action)} name=${skill_name} path=\"${escape_one_line(path)}\" hash=${content_hash}")
             },
             .TurnUsage {
                 seq, ts_ms, parent_span_id, role, sample, ..
@@ -309,29 +300,20 @@ priv fn opt_u64(value: Option<u64>) -> str {
     }
 }
 
-priv fn compact_preview(text: str, limit: u64) -> str {
+priv fn escape_one_line(text: str) -> str {
     let no_cr = text.replace("\r", "\\r")
     let no_lf = no_cr.replace("\n", "\\n")
-    let one_line = no_lf.replace("\t", "\\t")
-    if one_line.len() <= limit {
-        return one_line
-    }
-    let end = one_line.floor_char_boundary(limit)
-    "${one_line[0u64..end]}..."
+    no_lf.replace("\t", "\\t")
 }
 
 priv fn preview_tool_names(names: Vec<str>) -> str {
     let out = ""
     let count = 0u64
     for name in names {
-        if count >= MAX_PREVIEW_NAMES {
-            out.push(",...")
-            break
-        }
         if count > 0u64 {
             out.push(",")
         }
-        out.push(compact_preview(name.clone(), NAME_PREVIEW_BYTES))
+        out.push(escape_one_line(name.clone()))
         count += 1u64
     }
     out

@@ -86,3 +86,33 @@ fn launch_only_adds_handoffs_to_approved_steps() {
         Err("unexpected_or_duplicate_handoff")
     );
 }
+
+#[test]
+fn optional_dag_and_max_require_omitted_reasons() {
+    let mut seq_only = plan();
+    let obj = seq_only.as_object_mut().unwrap();
+    obj.remove("dag");
+    obj.remove("max");
+    assert_eq!(validate(seq_only.clone()), Err("omitted_reason_required"));
+
+    seq_only["omitted_reasons"] = json!({
+        "dag": "Single-file sequential change.",
+        "max": "No shared contract or scaffolding."
+    });
+    assert_eq!(validate(seq_only.clone()), Ok(()));
+
+    let modes: OrchestrationModes = serde_json::from_value(seq_only).unwrap();
+    let launch: LaunchOrchestration = serde_json::from_value(json!({"handoffs":[]})).unwrap();
+    assert_eq!(
+        launch.validate(&modes, OrchestrationMode::Dag, &BTreeSet::new()),
+        Err("orchestration_mode_unavailable")
+    );
+    assert_eq!(
+        launch.validate(&modes, OrchestrationMode::Max, &BTreeSet::new()),
+        Err("orchestration_mode_unavailable")
+    );
+
+    let mut bad_reason = plan();
+    bad_reason["omitted_reasons"] = json!({"dag": "Present mode cannot have omitted reason."});
+    assert_eq!(validate(bad_reason), Err("invalid_omitted_reason"));
+}

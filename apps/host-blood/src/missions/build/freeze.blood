@@ -243,7 +243,8 @@ priv fn fz_freeze_step(
     step_id: str,
 ) -> Option<str> {
     if mode != "max" { return .None }
-    for step in modes.max.steps.view_of() {
+    let .Some(max_plan) = modes.max else { return .None }
+    for step in max_plan.steps.view_of() {
         match step {
             .ContractFreeze { id, project_id, .. } => {
                 if id.clone() == step_id { return .Some(project_id.clone()) }
@@ -260,7 +261,8 @@ priv fn fz_freeze_steps(
 ) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     if mode != "max" { return out }
-    for step in modes.max.steps.view_of() {
+    let .Some(max_plan) = modes.max else { return out }
+    for step in max_plan.steps.view_of() {
         match step {
             .ContractFreeze { id, project_id, .. } => out.push((id.clone(), project_id.clone())),
             _ => (),

@@ -4,15 +4,14 @@ import { TransitionCard } from "~/domains/chat/components/TransitionCard";
 import { ActionButton } from "~/shared/ui/plan-controls";
 import { OrchestrationGraph } from "./OrchestrationGraph";
 import {
+  availableModes,
   isMode,
   modeLabel,
-  modes,
+  omittedModeEntries,
   planNodes,
   type Mode,
   type OrchestrationSubmission,
 } from "./wire";
-
-const items = modes.map((value) => ({ value, title: modeLabel[value] }));
 
 export function OrchestrationPlan(props: {
   submission: OrchestrationSubmission;
@@ -30,7 +29,14 @@ export function OrchestrationPlan(props: {
   onMode(mode: Mode): void;
   onApprove(): void;
 }) {
-  const nodes = computed(() => planNodes(props.submission, props.mode));
+  const modeItems = computed(() =>
+    availableModes(props.submission).map((value) => ({ value, title: modeLabel[value] })),
+  );
+  const effectiveMode = computed<Mode>(() =>
+    availableModes(props.submission).includes(props.mode) ? props.mode : "seq",
+  );
+  const omitted = computed(() => omittedModeEntries(props.submission));
+  const nodes = computed(() => planNodes(props.submission, effectiveMode()));
   const settled = () => props.approved || props.frozen || props.stale;
   const lockedMode = () => (props.approved ? props.approvedMode : null);
   const message = () => {
@@ -61,8 +67,8 @@ export function OrchestrationPlan(props: {
             else={
               <ChoiceField
                 label="Orchestration mode"
-                items={items}
-                value={props.mode}
+                items={modeItems()}
+                value={effectiveMode()}
                 disabled={props.busy || props.disabled || props.frozen}
                 onChange={(value) => {
                   if (isMode(value)) props.onMode(value);
@@ -76,11 +82,22 @@ export function OrchestrationPlan(props: {
               </Text>
             )}
           </If>
+          <If when={omitted().length > 0}>
+            <View class="gap-1">
+              <Each of={omitted()} key={(entry) => entry.mode}>
+                {(entry) => (
+                  <Text class="text-xs text-muted-foreground">
+                    {modeLabel[entry().mode] + " omitted · " + entry().reason}
+                  </Text>
+                )}
+              </Each>
+            </View>
+          </If>
           <OrchestrationGraph nodes={nodes()} projectName={props.projectName} />
           {props.verificationDocument}
           <If
             when={
-              props.mode === "max" &&
+              effectiveMode() === "max" &&
               !props.verificationDocument &&
               !props.approvalBlocker &&
               props.verificationScript

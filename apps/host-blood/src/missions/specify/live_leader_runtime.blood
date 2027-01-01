@@ -360,7 +360,8 @@ priv fn ll_freeze_steps(
         .Ok(value) => value,
         .Err(_) => return out,
     }
-    for step in submission.modes.max.steps.view_of() {
+    let .Some(max_plan) = submission.modes.max else { return out }
+    for step in max_plan.steps.view_of() {
         match step {
             .ContractFreeze { id, .. } => out.push(id.clone()),
             _ => (),

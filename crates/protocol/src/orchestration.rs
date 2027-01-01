@@ -78,6 +78,9 @@ impl LaunchOrchestration {
         mode: OrchestrationMode,
         references: &BTreeSet<String>,
     ) -> Result<(), &'static str> {
+        if !modes.has_mode(mode) {
+            return Err("orchestration_mode_unavailable");
+        }
         let mut expected: BTreeSet<_> = if mode == OrchestrationMode::Seq {
             BTreeSet::from(["builder"])
         } else {
@@ -151,8 +154,15 @@ fn bounded(value: &str, max: usize) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct OrchestrationModes {
     pub seq: SequentialPlan,
-    pub dag: ParallelPlan,
-    pub max: ParallelPlan,
+    /// Optional DAG plan; omitted when sequential execution is strictly required or trivial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dag: Option<ParallelPlan>,
+    /// Optional Max Parallel plan; omitted when no shared freeze/scaffolding unlocks parallel Workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<ParallelPlan>,
+    /// Explicit justification for each omitted optional mode (`"dag"` and/or `"max"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_reasons: Option<BTreeMap<String, String>>,
     /// Deliverable coverage for each mode; omitted on legacy submissions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<OrchestrationCoverage>,
@@ -164,18 +174,20 @@ pub struct OrchestrationModes {
 pub struct OrchestrationCoverage {
     /// Sequential todo IDs to delivered result IDs.
     pub seq: BTreeMap<String, Vec<String>>,
-    /// DAG Work Slice IDs to delivered result IDs.
-    pub dag: BTreeMap<String, Vec<String>>,
-    /// Max Parallel Work Slice and Contract Freeze IDs to delivered result IDs.
-    pub max: BTreeMap<String, Vec<String>>,
+    /// DAG Work Slice IDs to delivered result IDs; present iff `modes.dag` is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dag: Option<BTreeMap<String, Vec<String>>>,
+    /// Max Parallel Work Slice and Contract Freeze IDs to delivered result IDs; present iff `modes.max` is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<BTreeMap<String, Vec<String>>>,
 }
 
 impl OrchestrationCoverage {
-    fn for_mode(&self, mode: OrchestrationMode) -> &BTreeMap<String, Vec<String>> {
+    fn for_mode(&self, mode: OrchestrationMode) -> Option<&BTreeMap<String, Vec<String>>> {
         match mode {
-            OrchestrationMode::Seq => &self.seq,
-            OrchestrationMode::Dag => &self.dag,
-            OrchestrationMode::Max => &self.max,
+            OrchestrationMode::Seq => Some(&self.seq),
+            OrchestrationMode::Dag => self.dag.as_ref(),
+            OrchestrationMode::Max => self.max.as_ref(),
         }
     }
 }
@@ -257,11 +269,19 @@ impl OrchestrationStep {
 }
 
 impl OrchestrationModes {
+    pub fn has_mode(&self, mode: OrchestrationMode) -> bool {
+        match mode {
+            OrchestrationMode::Seq => true,
+            OrchestrationMode::Dag => self.dag.is_some(),
+            OrchestrationMode::Max => self.max.is_some(),
+        }
+    }
+
     pub fn steps(&self, mode: OrchestrationMode) -> &[OrchestrationStep] {
         match mode {
             OrchestrationMode::Seq => &self.seq.steps,
-            OrchestrationMode::Dag => &self.dag.steps,
-            OrchestrationMode::Max => &self.max.steps,
+            OrchestrationMode::Dag => self.dag.as_ref().map_or(&[], |plan| plan.steps.as_slice()),
+            OrchestrationMode::Max => self.max.as_ref().map_or(&[], |plan| plan.steps.as_slice()),
         }
     }
 
@@ -286,8 +306,36 @@ impl OrchestrationModes {
         {
             return Err("invalid_sequential_verify");
         }
-        validate_parallel(&self.dag.steps, projects, false)?;
-        validate_parallel(&self.max.steps, projects, true)
+        if let Some(dag) = &self.dag {
+            validate_parallel(&dag.steps, projects, false)?;
+        }
+        if let Some(max) = &self.max {
+            validate_parallel(&max.steps, projects, true)?;
+        }
+        if let Some(reasons) = &self.omitted_reasons {
+            for (key, value) in reasons {
+                let omitted = match key.as_str() {
+                    "dag" => self.dag.is_none(),
+                    "max" => self.max.is_none(),
+                    _ => return Err("invalid_omitted_reason"),
+                };
+                if !omitted || !bounded(value, 512) {
+                    return Err("invalid_omitted_reason");
+                }
+            }
+        }
+        for (key, present) in [("dag", self.dag.is_some()), ("max", self.max.is_some())] {
+            if !present
+                && !self
+                    .omitted_reasons
+                    .as_ref()
+                    .and_then(|reasons| reasons.get(key))
+                    .is_some_and(|reason| bounded(reason, 512))
+            {
+                return Err("omitted_reason_required");
+            }
+        }
+        Ok(())
     }
 
     /// Validate each mode's Build step mapping against the saved deliverables.
@@ -310,12 +358,24 @@ impl OrchestrationModes {
             OrchestrationMode::Dag,
             OrchestrationMode::Max,
         ] {
-            validate_mode_coverage(
-                mode,
-                self.steps(mode),
-                coverage.for_mode(mode),
-                deliverables,
-            )?;
+            match (self.has_mode(mode), coverage.for_mode(mode)) {
+                (true, Some(map)) => {
+                    validate_mode_coverage(mode, self.steps(mode), map, deliverables)?;
+                }
+                (true, None) => {
+                    return Err(DeliverableValidationError::new(
+                        DeliverableValidationCode::CoverageRequired,
+                    )
+                    .mode(mode));
+                }
+                (false, Some(_)) => {
+                    return Err(DeliverableValidationError::new(
+                        DeliverableValidationCode::CoverageUnknownStep,
+                    )
+                    .mode(mode));
+                }
+                (false, None) => {}
+            }
         }
         Ok(())
     }

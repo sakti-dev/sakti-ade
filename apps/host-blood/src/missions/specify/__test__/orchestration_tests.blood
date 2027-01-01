@@ -37,7 +37,10 @@ test "orchestration preview rejects reversed deliverables and identifies prerequ
     let .Some(coverage) = modes.coverage else { assert false; return }
     coverage.seq.insert("first", ["b"])
     coverage.seq.insert("second", ["a"])
-    let changed = OrchestrationModes { seq: modes.seq, dag: modes.dag, max: modes.max, coverage: .Some(coverage) }
+    let changed = OrchestrationModes {
+        seq: modes.seq, dag: modes.dag, max: modes.max,
+        omitted_reasons: modes.omitted_reasons, coverage: .Some(coverage),
+    }
     let .Some(issue) = validate_orchestration_preview(changed, ["p"], preview_deliverables()) else { assert false; return }
     assert issue.error == "deliverable_prerequisite_unsatisfied"
     assert issue.mode == .Some("seq")
@@ -50,27 +53,62 @@ test "orchestration preview rejects unknown projects and missing coverage" {
     let modes = sample_modes("p", "pi")?
     let .Some(project) = validate_orchestration_preview(modes.clone(), ["foreign"], preview_deliverables()) else { assert false; return }
     assert project.error == "unknown_orchestration_project"
-    let legacy = OrchestrationModes { seq: modes.seq, dag: modes.dag, max: modes.max }
+    let legacy = OrchestrationModes { seq: modes.seq, dag: modes.dag, max: modes.max, omitted_reasons: modes.omitted_reasons }
     let .Some(coverage) = validate_orchestration_preview(legacy, ["p"], preview_deliverables()) else { assert false; return }
     assert coverage.error == "coverage_required"
 }
 
 test "orchestration preview rejects a parallel cycle and a worker bypassing freeze" {
     let cyclic = sample_modes("p", "pi")?
-    cyclic.dag.steps[2u64] = .WorkSlice {
+    let .Some(dag_plan) = cyclic.dag.clone() else { assert false; return }
+    dag_plan.steps[2u64] = .WorkSlice {
         id: "work1", title: "Work 1", project_id: "p", depends_on: ["work2"], agent: host_blood.contracts.Configuration { agent_id: "pi" },
     }
+    cyclic.dag = .Some(dag_plan)
     let .Some(cycle) = validate_orchestration_preview(cyclic, ["p"], preview_deliverables()) else { assert false; return }
     assert cycle.error == "cycle_or_unknown_dependency"
 
     let unfrozen = sample_modes("p", "pi")?
     let agent = host_blood.contracts.Configuration { agent_id: "pi" }
-    unfrozen.max.steps[1u64] = .WorkSlice {
+    let .Some(max_plan) = unfrozen.max.clone() else { assert false; return }
+    max_plan.steps[1u64] = .WorkSlice {
         id: "work", title: "Work", project_id: "p", depends_on: [], agent: agent.clone(),
     }
-    unfrozen.max.steps[2u64] = .Verify {
+    max_plan.steps[2u64] = .Verify {
         id: "review", title: "Review", depends_on: ["work", "freeze"], agent,
     }
+    unfrozen.max = .Some(max_plan)
     let .Some(freeze) = validate_orchestration_preview(unfrozen, ["p"], preview_deliverables()) else { assert false; return }
     assert freeze.error == "worker_must_follow_contract_freeze"
+}
+
+test "orchestration preview allows optional dag and max with omitted_reasons" {
+    let modes = sample_modes("p", "pi")?
+    let .Some(cov) = modes.coverage.clone() else { assert false; return }
+    let missing_reason = OrchestrationModes {
+        seq: modes.seq.clone(), dag: .None, max: .None,
+        coverage: .Some(OrchestrationCoverage { seq: cov.seq.clone() }),
+    }
+    let .Some(err) = validate_orchestration_preview(missing_reason, ["p"], preview_deliverables()) else { assert false; return }
+    assert err.error == "omitted_reason_required"
+
+    let reasons: Map<str, str> = Map.new()
+    reasons.insert("dag", "Single-file sequential task.")
+    reasons.insert("max", "No shared contract or fan-out.")
+    let seq_only = OrchestrationModes {
+        seq: modes.seq.clone(), dag: .None, max: .None,
+        omitted_reasons: .Some(reasons),
+        coverage: .Some(OrchestrationCoverage { seq: cov.seq.clone() }),
+    }
+    assert validate_orchestration_preview(seq_only, ["p"], preview_deliverables()).is_none()
+
+    let bad_reasons: Map<str, str> = Map.new()
+    bad_reasons.insert("dag", "Present mode must not have omitted reason.")
+    let invalid = OrchestrationModes {
+        seq: modes.seq, dag: modes.dag, max: modes.max,
+        omitted_reasons: .Some(bad_reasons),
+        coverage: .Some(cov),
+    }
+    let .Some(bad) = validate_orchestration_preview(invalid, ["p"], preview_deliverables()) else { assert false; return }
+    assert bad.error == "invalid_omitted_reason"
 }

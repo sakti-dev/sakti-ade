@@ -104,8 +104,8 @@ priv fn hh_launch_verify(
     let saved = std.json.decode<host_blood.missions.specify.OrchestrationSubmission>(raw) ?? fail sql.Error.Usage
     let steps = match host_blood.db.sql_opt_text_at(rows, 0u64, 1u64).unwrap_or("") {
         "seq" => saved.modes.seq.steps.clone(),
-        "dag" => saved.modes.dag.steps.clone(),
-        "max" => saved.modes.max.steps.clone(),
+        "dag" => match saved.modes.dag { .Some(plan) => plan.steps.clone(), .None => fail sql.Error.Usage },
+        "max" => match saved.modes.max { .Some(plan) => plan.steps.clone(), .None => fail sql.Error.Usage },
         _ => fail sql.Error.Usage,
     }
     let verify: Option<host_blood.contracts.Selection> = .None

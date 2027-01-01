@@ -163,7 +163,7 @@ test("accepts the three preview modes and rejects a plan the Client cannot draw"
       modes: {
         ...plan.modes,
         dag: {
-          steps: plan.modes.dag.steps.map((step) =>
+          steps: plan.modes.dag!.steps.map((step) =>
             step.id === "api" ? { ...step, depends_on: ["tests"] } : step,
           ),
         },
@@ -176,7 +176,7 @@ test("accepts the three preview modes and rejects a plan the Client cannot draw"
       modes: {
         ...plan.modes,
         dag: {
-          steps: plan.modes.dag.steps.map((step) =>
+          steps: plan.modes.dag!.steps.map((step) =>
             step.id === "ui" ? { ...step, depends_on: ["ghost"] } : step,
           ),
         },
@@ -189,13 +189,31 @@ test("accepts the three preview modes and rejects a plan the Client cannot draw"
       modes: {
         ...plan.modes,
         max: {
-          steps: plan.modes.max.steps.map((step) =>
+          steps: plan.modes.max!.steps.map((step) =>
             step.id === "verify" ? { ...step, depends_on: ["api"] } : step,
           ),
         },
       },
     }),
   ).toBe(false);
+  expect(
+    isSubmission({
+      ...plan,
+      modes: { seq: plan.modes.seq },
+    }),
+  ).toBe(false);
+  expect(
+    isSubmission({
+      ...plan,
+      modes: {
+        seq: plan.modes.seq,
+        omitted_reasons: {
+          dag: "Single-file sequential change.",
+          max: "No shared contract or fan-out.",
+        },
+      },
+    }),
+  ).toBe(true);
 });
 
 test("an unavailable Max Parallel check is shown before approval", async () => {

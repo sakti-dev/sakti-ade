@@ -275,9 +275,20 @@ priv fn lc_mode_steps(
 ) -> Vec<host_blood.missions.specify.OrchestrationStep> {
     match mode {
         "seq" => modes.seq.steps,
-        "dag" => modes.dag.steps,
-        "max" => modes.max.steps,
+        "dag" => match modes.dag { .Some(plan) => plan.steps, .None => [] },
+        "max" => match modes.max { .Some(plan) => plan.steps, .None => [] },
         _ => [],
+    }
+}
+
+priv fn lc_mode_available(
+    modes: host_blood.missions.specify.OrchestrationModes, mode: str,
+) -> bool {
+    match mode {
+        "seq" => true,
+        "dag" => modes.dag.is_some(),
+        "max" => modes.max.is_some(),
+        _ => false,
     }
 }
 
@@ -436,16 +447,48 @@ priv fn lc_validate_modes(
         if lc_step_id(step) == "builder" { return false }
     }
     if !lc_validate_worker_configs(modes.clone()) { return false }
-    lc_validate_parallel(modes.dag.steps.clone(), projects.clone(), false)
-        && lc_validate_parallel(modes.max.steps.clone(), projects, true)
+    if modes.dag.clone() is .Some(dag) {
+        if !lc_validate_parallel(dag.steps, projects.clone(), false) { return false }
+    }
+    if modes.max.clone() is .Some(max) {
+        if !lc_validate_parallel(max.steps, projects, true) { return false }
+    }
+    if modes.omitted_reasons.clone() is .Some(reasons) {
+        for key in reasons.keys_view() {
+            let valid_key = match key {
+                "dag" => modes.dag.is_none(),
+                "max" => modes.max.is_none(),
+                _ => false,
+            }
+            if !valid_key { return false }
+            let val = reasons.lookup(key.clone()).unwrap_or("")
+            if val.trim().is_empty() || val.len() > 512u64 { return false }
+        }
+    }
+    if modes.dag.is_none() {
+        let reason = match modes.omitted_reasons.clone() {
+            .Some(reasons) => reasons.lookup("dag").unwrap_or(""),
+            .None => "",
+        }
+        if reason.trim().is_empty() || reason.len() > 512u64 { return false }
+    }
+    if modes.max.is_none() {
+        let reason = match modes.omitted_reasons.clone() {
+            .Some(reasons) => reasons.lookup("max").unwrap_or(""),
+            .None => "",
+        }
+        if reason.trim().is_empty() || reason.len() > 512u64 { return false }
+    }
+    true
 }
 
 priv fn lc_validate_worker_configs(
     modes: host_blood.missions.specify.OrchestrationModes,
 ) -> bool {
     if !lc_valid_worker(modes.seq.builder.clone()) { return false }
-    let plans: Vec<Vec<host_blood.missions.specify.OrchestrationStep>> =
-        [modes.seq.steps.clone(), modes.dag.steps.clone(), modes.max.steps.clone()]
+    let plans: Vec<Vec<host_blood.missions.specify.OrchestrationStep>> = [modes.seq.steps.clone()]
+    if modes.dag.clone() is .Some(plan) { plans.push(plan.steps) }
+    if modes.max.clone() is .Some(plan) { plans.push(plan.steps) }
     for steps in plans.view_of() {
         for step in steps.view_of() {
             match lc_step_agent(step.clone()) {
@@ -544,6 +587,9 @@ priv fn lc_validate_launch(
     mode: str,
     references: Vec<str>,
 ) -> Option<str> {
+    if !lc_mode_available(modes.clone(), mode.clone()) {
+        return .Some("orchestration_mode_unavailable".clone())
+    }
     let expected: Vec<str> = []
     if mode == "seq" {
         expected.push("builder".clone())

@@ -158,7 +158,10 @@ priv fn publish_orchestration(
         if id.is_empty() {
             "\n\nHost: Orchestration submission not saved (store_unavailable)."
         } else {
-            "\n\nHost: Orchestration submission ${id} saved for revision ${gate.current} with seq, dag, and max previews (not approved)."
+            let saved_modes = "seq"
+            if input.modes.dag.is_some() { saved_modes = "${saved_modes}, dag" }
+            if input.modes.max.is_some() { saved_modes = "${saved_modes}, max" }
+            "\n\nHost: Orchestration submission ${id} saved for revision ${gate.current} (${saved_modes}; not approved)."
         }
     }
     let _ = host_blood.db.sql_exec_tx(tx,

@@ -329,9 +329,13 @@ priv fn draft_submit_orchestration(
         valid
     }
     if !valid { return refused("invalid_agent_selection") }
-    let blocker = host_blood.missions.build.max_preview_blocker(
-        db, scope.mission_id, review.revision, review.proposal.projects, review.proposal.verification_check,
-    ) ?? return refused("store_unavailable")
+    let blocker: Option<str> = if input.modes.max.is_some() {
+        host_blood.missions.build.max_preview_blocker(
+            db, scope.mission_id, review.revision, review.proposal.projects, review.proposal.verification_check,
+        ) ?? return refused("store_unavailable")
+    } else {
+        .None
+    }
     if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) {
         return refused("stale_leader_turn")
     }
@@ -361,6 +365,9 @@ priv fn draft_submit_orchestration(
 priv fn orchestration_issue_reply(issue: PreviewIssue) -> host_blood.toolkits.codemode.ToolReply {
     if issue.error == "deliverables_required" {
         return ok(r#"{"error":"deliverables_required","action":"Use specify.propose to save the deliverables for the existing specification and references. Wait for the Host-confirmed revision and submit that revision."}"#)
+    }
+    if issue.error == "omitted_reason_required" || issue.error == "invalid_omitted_reason" {
+        return ok("{\"error\":${std.json.encode(issue.error)},\"action\":\"Provide a concise non-empty omitted_reasons entry (<= 512 chars) for each omitted optional mode (dag and/or max), and do not include reasons for modes that are present.\"}")
     }
     if issue.mode.is_none() && issue.error != "coverage_required" { return refused(issue.error) }
     let action = match issue.error {
