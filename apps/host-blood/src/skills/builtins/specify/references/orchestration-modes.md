@@ -13,7 +13,7 @@ Pass `{ revision, modes: { seq, dag, max, coverage: { seq, dag, max } } }` to `s
 - **`dag`:** `1–64` `work_slice` steps, exactly `1` `verify` step (transitively follows every step), `0` `todo`/`contract_freeze` steps, acyclic. Keep parallel same-Project slices on disjoint `owned_paths`.
 - **`max`:** `1–64` `work_slice` steps, `1` `verify` step (transitively follows every step), `0` `todo` steps, and `1..=projects.len()` `contract_freeze` steps (at most one per Project). Every `contract_freeze` has `title`, `depends_on: []`, non-empty `summary` (`<= 1024` chars), and owns its own deliverable ID separate from `work_slice`s (so a Project with both a freeze and a `work_slice` needs `>= 2` deliverables). **Every `work_slice` must transitively depend on ALL `contract_freeze` steps.**
 
-## Minimal example (`proj_a`: `d_api_contract`, `d_api`; `proj_b`: `d_ui_contract`, `d_ui`)
+## Minimal example (illustrative IDs only — always use the saved revision's actual Project and deliverable IDs)
 
 ```json
 {
@@ -22,35 +22,35 @@ Pass `{ revision, modes: { seq, dag, max, coverage: { seq, dag, max } } }` to `s
     "seq": {
       "builder": { "agent_id": "worker", "model": null, "options": {} },
       "steps": [
-        { "kind": "todo", "id": "t_api_c", "title": "Define API contract" },
-        { "kind": "todo", "id": "t_api", "title": "Implement API" },
-        { "kind": "todo", "id": "t_ui_c", "title": "Define UI contract" },
-        { "kind": "todo", "id": "t_ui", "title": "Implement UI" },
-        { "kind": "verify", "id": "v_seq", "title": "Verify all", "agent": { "agent_id": "worker", "model": null, "options": {} }, "depends_on": ["t_ui"] }
+        { "kind": "todo", "id": "t_auth_c", "title": "Define auth spec" },
+        { "kind": "todo", "id": "t_auth", "title": "Implement auth" },
+        { "kind": "todo", "id": "t_bill_c", "title": "Define billing spec" },
+        { "kind": "todo", "id": "t_bill", "title": "Implement billing" },
+        { "kind": "verify", "id": "v_seq", "title": "Verify all", "agent": { "agent_id": "worker", "model": null, "options": {} }, "depends_on": ["t_bill"] }
       ]
     },
     "dag": {
       "steps": [
-        { "kind": "work_slice", "id": "w_api_c", "title": "Define API contract", "project_id": "proj_a", "depends_on": [], "agent": { "agent_id": "worker", "model": null, "options": {} } },
-        { "kind": "work_slice", "id": "w_api", "title": "Implement API", "project_id": "proj_a", "depends_on": ["w_api_c"], "agent": { "agent_id": "worker", "model": null, "options": {} } },
-        { "kind": "work_slice", "id": "w_ui_c", "title": "Define UI contract", "project_id": "proj_b", "depends_on": [], "agent": { "agent_id": "worker", "model": null, "options": {} } },
-        { "kind": "work_slice", "id": "w_ui", "title": "Implement UI", "project_id": "proj_b", "depends_on": ["w_ui_c"], "agent": { "agent_id": "worker", "model": null, "options": {} } },
-        { "kind": "verify", "id": "v_dag", "title": "Verify all", "agent": { "agent_id": "worker", "model": null, "options": {} }, "depends_on": ["w_api", "w_ui"] }
+        { "kind": "work_slice", "id": "w_auth_c", "title": "Define auth spec", "project_id": "proj_x", "depends_on": [], "agent": { "agent_id": "worker", "model": null, "options": {} } },
+        { "kind": "work_slice", "id": "w_auth", "title": "Implement auth", "project_id": "proj_x", "depends_on": ["w_auth_c"], "agent": { "agent_id": "worker", "model": null, "options": {} } },
+        { "kind": "work_slice", "id": "w_bill_c", "title": "Define billing spec", "project_id": "proj_y", "depends_on": [], "agent": { "agent_id": "worker", "model": null, "options": {} } },
+        { "kind": "work_slice", "id": "w_bill", "title": "Implement billing", "project_id": "proj_y", "depends_on": ["w_bill_c"], "agent": { "agent_id": "worker", "model": null, "options": {} } },
+        { "kind": "verify", "id": "v_dag", "title": "Verify all", "agent": { "agent_id": "worker", "model": null, "options": {} }, "depends_on": ["w_auth", "w_bill"] }
       ]
     },
     "max": {
       "steps": [
-        { "kind": "contract_freeze", "id": "f_api", "title": "Freeze API contract", "project_id": "proj_a", "depends_on": [], "summary": "Lock API endpoints, schemas, and errors.", "agent": { "agent_id": "worker", "model": null, "options": {} } },
-        { "kind": "contract_freeze", "id": "f_ui", "title": "Freeze UI contract", "project_id": "proj_b", "depends_on": [], "summary": "Lock UI props, state, and API bindings.", "agent": { "agent_id": "worker", "model": null, "options": {} } },
-        { "kind": "work_slice", "id": "m_api", "title": "Implement API", "project_id": "proj_a", "depends_on": ["f_api", "f_ui"], "agent": { "agent_id": "worker", "model": null, "options": {} } },
-        { "kind": "work_slice", "id": "m_ui", "title": "Implement UI", "project_id": "proj_b", "depends_on": ["f_api", "f_ui"], "agent": { "agent_id": "worker", "model": null, "options": {} } },
-        { "kind": "verify", "id": "v_max", "title": "Verify all", "agent": { "agent_id": "worker", "model": null, "options": {} }, "depends_on": ["m_api", "m_ui"] }
+        { "kind": "contract_freeze", "id": "f_auth", "title": "Freeze auth spec", "project_id": "proj_x", "depends_on": [], "summary": "Lock auth endpoints, schemas, and errors.", "agent": { "agent_id": "worker", "model": null, "options": {} } },
+        { "kind": "contract_freeze", "id": "f_bill", "title": "Freeze billing spec", "project_id": "proj_y", "depends_on": [], "summary": "Lock billing events, payloads, and bindings.", "agent": { "agent_id": "worker", "model": null, "options": {} } },
+        { "kind": "work_slice", "id": "m_auth", "title": "Implement auth", "project_id": "proj_x", "depends_on": ["f_auth", "f_bill"], "agent": { "agent_id": "worker", "model": null, "options": {} } },
+        { "kind": "work_slice", "id": "m_bill", "title": "Implement billing", "project_id": "proj_y", "depends_on": ["f_auth", "f_bill"], "agent": { "agent_id": "worker", "model": null, "options": {} } },
+        { "kind": "verify", "id": "v_max", "title": "Verify all", "agent": { "agent_id": "worker", "model": null, "options": {} }, "depends_on": ["m_auth", "m_bill"] }
       ]
     },
     "coverage": {
-      "seq": { "t_api_c": ["d_api_contract"], "t_api": ["d_api"], "t_ui_c": ["d_ui_contract"], "t_ui": ["d_ui"] },
-      "dag": { "w_api_c": ["d_api_contract"], "w_api": ["d_api"], "w_ui_c": ["d_ui_contract"], "w_ui": ["d_ui"] },
-      "max": { "f_api": ["d_api_contract"], "f_ui": ["d_ui_contract"], "m_api": ["d_api"], "m_ui": ["d_ui"] }
+      "seq": { "t_auth_c": ["d_auth_spec"], "t_auth": ["d_auth"], "t_bill_c": ["d_bill_spec"], "t_bill": ["d_bill"] },
+      "dag": { "w_auth_c": ["d_auth_spec"], "w_auth": ["d_auth"], "w_bill_c": ["d_bill_spec"], "w_bill": ["d_bill"] },
+      "max": { "f_auth": ["d_auth_spec"], "f_bill": ["d_bill_spec"], "m_auth": ["d_auth"], "m_bill": ["d_bill"] }
     }
   }
 }
