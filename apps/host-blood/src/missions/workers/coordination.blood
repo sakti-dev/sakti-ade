@@ -415,7 +415,7 @@ pub fn worker_update_todos(
     args_json: str,
     ts_ms: u64,
 ) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoordinationError } {
-    if args_json.len() > 32768u64 { fail .InvalidRequest }
+    if args_json.len() > 524_288u64 { fail .InvalidRequest }
     let result = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
             sql.exec_script(WORKER_COORDINATION_SCHEMA)?
@@ -554,10 +554,10 @@ pub fn worker_complete(
                     fail CoordinationError.Conflict
                 }
                 if !coord_live_worker(tx, run.clone())? { fail CoordinationError.StaleAttempt }
-                if !host_blood.util.non_empty_field(args.report.clone(), 32768u64) {
+                if !host_blood.util.non_empty_field(args.report.clone(), 262_144u64) {
                     return CheckOutcome {
                         replay: .None,
-                        blocked: .Some("{\"code\":\"precondition_failed\",\"reason\":\"A nonempty report of at most 32 KiB is required\"}"),
+                        blocked: .Some("{\"code\":\"precondition_failed\",\"reason\":\"A nonempty report of at most 256 KiB is required\"}"),
                     }
                 }
                 let handoff = coord_handoff_for(tx, run.clone())?

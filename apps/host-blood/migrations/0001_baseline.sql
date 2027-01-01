@@ -209,7 +209,7 @@ CREATE TABLE specify_turns(
  selection TEXT NOT NULL,
  revision_at_submit INTEGER NOT NULL CHECK(revision_at_submit BETWEEN 0 AND 4294967295),
  state TEXT NOT NULL CHECK(state IN ('queued','running','completed','failed','cancelled','interrupted')),
- reply TEXT NOT NULL DEFAULT '' CHECK(length(CAST(reply AS BLOB)) <= 32768),
+ reply TEXT NOT NULL DEFAULT '' CHECK(length(CAST(reply AS BLOB)) <= 16777216),
  error TEXT,
  cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
  dispatch_evidence TEXT CHECK(dispatch_evidence IN ('not_dispatched','dispatched')),
@@ -223,7 +223,7 @@ CREATE TABLE specify_revisions(
  revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 4294967295),
  origin TEXT NOT NULL CHECK(origin IN ('leader','user')),
  source_turn_id TEXT UNIQUE REFERENCES specify_turns(turn_id),
- content TEXT NOT NULL CHECK(length(CAST(content AS BLOB)) <= 65536),
+ content TEXT NOT NULL CHECK(length(CAST(content AS BLOB)) <= 16777216),
  PRIMARY KEY(mission_id, revision),
  CHECK((origin='leader')=(source_turn_id IS NOT NULL))
 );
@@ -538,7 +538,7 @@ CREATE TABLE worker_runs (
     reaped INTEGER NOT NULL DEFAULT 0 CHECK(reaped IN (0,1)),
     process_group INTEGER CHECK(process_group>1),
     error_code TEXT,
-    output TEXT NOT NULL DEFAULT '' CHECK(length(CAST(output AS BLOB))<=32768),
+    output TEXT NOT NULL DEFAULT '' CHECK(length(CAST(output AS BLOB))<=16777216),
     UNIQUE(attempt_id,generation)
 );
 
@@ -657,7 +657,7 @@ CREATE TABLE verify_runs (
     direction TEXT CHECK(length(CAST(direction AS BLOB)) BETWEEN 1 AND 8192),
     state TEXT NOT NULL CHECK(state IN
       ('queued','running','interrupted','failed','passed','findings','accepted')),
-    partial_text TEXT NOT NULL DEFAULT '' CHECK(length(CAST(partial_text AS BLOB))<=32768),
+    partial_text TEXT NOT NULL DEFAULT '' CHECK(length(CAST(partial_text AS BLOB))<=16777216),
     error_code TEXT,
     dispatch TEXT CHECK(dispatch IN ('not_dispatched','dispatched')),
     CHECK((state IN ('failed','interrupted'))=(error_code IS NOT NULL))
@@ -1147,7 +1147,7 @@ CREATE TABLE leader_adjustment_messages (
 CREATE TABLE leader_adjustments (
     turn_id TEXT PRIMARY KEY REFERENCES leader_adjustment_messages(turn_id),
     build_id TEXT NOT NULL REFERENCES lifecycle_state(build_id),
-    arguments TEXT NOT NULL CHECK(json_valid(arguments) AND length(CAST(arguments AS BLOB))<=32768),
+    arguments TEXT NOT NULL CHECK(json_valid(arguments) AND length(CAST(arguments AS BLOB))<=16777216),
     bindings TEXT NOT NULL CHECK(json_valid(bindings)),
     expected_version INTEGER NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('holding','applied','approval_required','stale')),
@@ -1990,7 +1990,7 @@ CREATE TABLE blood_skill_versions (
     revision INTEGER NOT NULL CHECK(revision >= 1),
     name TEXT NOT NULL CHECK(length(name) > 0 AND length(CAST(name AS BLOB)) <= 128),
     description TEXT NOT NULL CHECK(length(CAST(description AS BLOB)) <= 1024),
-    markdown TEXT NOT NULL CHECK(length(CAST(markdown AS BLOB)) <= 32768),
+    markdown TEXT NOT NULL CHECK(length(CAST(markdown AS BLOB)) <= 16777216),
     roles_json TEXT NOT NULL CHECK(json_valid(roles_json)),
     project_ids_json TEXT NOT NULL CHECK(json_valid(project_ids_json)),
     PRIMARY KEY(skill_id, revision),

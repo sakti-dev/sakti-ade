@@ -217,7 +217,7 @@ test "role_registry matches toolkit shell rules and build_role_grant filters wit
     let plan_spec = host_blood.agents.runtime.role_spec(.Plan)
     let plan_grant = host_blood.agents.runtime.build_role_grant(plan_spec, scope, .None, .None)
     assert plan_grant.tools.contains("mission.propose")
-    assert !plan_grant.tools.contains("bash")
+    assert plan_grant.tools.contains("bash")
     assert !plan_grant.tools.contains("write")
 }
 

@@ -7,7 +7,7 @@ namespace host_blood.missions.specify
 /// paginated public activity feed.
 priv const SPECIFY_SCOPE: str = "specify"
 priv const TEXT_LIMIT: u64 = 8192
-priv const REPLY_LIMIT: u64 = 32768
+priv const REPLY_LIMIT: u64 = 16_777_216
 
 // --- Shared sql.sqlite helpers ---------------------------------------------
 // The Specify store keeps its original positional-row shape while moving from
@@ -646,7 +646,7 @@ priv fn store_conversation(path: str, mission_id: str) -> ConversationView needs
         if lc_table_exists(tx, "specify_operations") {
             let op_rows = host_blood.db.sql_rows_tx(tx,
                 "SELECT result_key, json_extract(payload,'$.source')
-                 FROM specify_operations WHERE mission_id=? AND kind='turn'",
+                 FROM specify_operations WHERE mission_id=? AND kind='turn' AND json_valid(payload)",
                 [sql.text(mission_id.clone())],
             )?
             for op_i in 0..op_rows.len() {
@@ -1157,7 +1157,7 @@ priv fn read_turn(tx: sql.Tx, mission_id: str, turn_id: str) -> Option<TurnRecor
     if lc_table_exists(tx, "specify_operations") {
         let op_rows = host_blood.db.sql_rows_tx(tx,
             "SELECT json_extract(payload,'$.source')
-             FROM specify_operations WHERE result_key=? AND kind='turn' LIMIT 1",
+             FROM specify_operations WHERE result_key=? AND kind='turn' AND json_valid(payload) LIMIT 1",
             [sql.text(record.turn_id.clone())],
         )?
         if !op_rows.is_empty() {

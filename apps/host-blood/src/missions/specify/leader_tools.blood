@@ -47,19 +47,17 @@ CREATE TABLE IF NOT EXISTS blood_work_slice_takeovers (
 """
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
 pub struct LeaderWorkerMessage {
     pub slice_id: str,
     pub text: str,
 }
 
-/// The Worker chat dispatcher accepts 1..=8192 bytes, non-blank, no NUL. The
-/// Leader tool's strict object keeps only `slice_id` and `text`.
+/// Parse a Worker chat message while tolerating harmless extra fields.
 pub fn parse_leader_message(args_json: str) -> Option<LeaderWorkerMessage> {
-    if args_json.len() > 16384u64 { return .None }
+    if args_json.len() > 131_072u64 { return .None }
     let message = std.json.decode<LeaderWorkerMessage>(args_json) ?? return .None
     if !host_blood.toolkits.worker_observation.valid_id(message.slice_id) { return .None }
-    if message.text.trim().is_empty() || message.text.len() > 8192u64 || message.text.contains("\0") {
+    if message.text.trim().is_empty() || message.text.len() > 65_536u64 || message.text.contains("\0") {
         return .None
     }
     .Some(message)
@@ -148,7 +146,6 @@ priv struct StatusOutput {
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
 priv struct ManageSlice {
     pub id: str,
     pub title: str,
@@ -158,7 +155,6 @@ priv struct ManageSlice {
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
 priv struct ManageRequest {
     pub slice_id: str,
     pub action: str,

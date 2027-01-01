@@ -470,15 +470,13 @@ test "role glue: pinned names keep frozen files while unrelated discovery uses t
         assert replies.0.ok
         assert replies.0.result_json.contains("pinned one")
         assert !replies.0.result_json.contains("pinned two")
-        assert replies.0.result_json.contains("\"revision\":1")
-        assert replies.1.ok
-        assert replies.1.result_json.contains("pinned notes one")
-        assert !replies.1.result_json.contains("pinned notes two")
+        assert replies.0.result_json.contains("<skill_content")
+        assert !replies.1.ok
+        assert replies.1.result_json.contains("invalid_request")
         assert replies.2.ok
         assert replies.2.result_json.contains("other two")
-        assert replies.3.ok
-        assert replies.3.result_json.contains("pinned-skill")
-        assert replies.3.result_json.contains("other-skill")
+        assert !replies.3.ok
+        assert replies.3.result_json.contains("invalid_request")
         assert !replies.4.ok
         assert replies.4.result_json.contains("forbidden")
         assert !replies.5.ok

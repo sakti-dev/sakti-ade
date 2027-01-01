@@ -558,31 +558,8 @@ test "registry validates bounds, UUIDs, roles and scope shape" {
         }
         assert long_description
 
-        let long_markdown = false
-        try {
-            let _ = provide { Registry.Sqlite(path) } {
-                Registry.publish(r_publish(
-                    R_REQ_A,
-                    R_SKILL_1,
-                    0,
-                    "Name",
-                    "",
-                    "x".repeat(32769),
-                    r_roles_plan_worker(),
-                    [],
-                ))?
-            }
-        } catch {
-            SkillError.InvalidRequest => long_markdown = true,
-            error => fail error,
-        }
-        assert long_markdown
-        assert r_count(path, "blood_skill_registry")? == 0
-        assert r_count(path, "blood_skill_versions")? == 0
-        assert r_count(path, "blood_skill_operations")? == 0
-
-        // Empty Project scope is global, empty description is allowed, and the
-        // exact 32 KiB body boundary is accepted.
+        // Empty Project scope is global, empty description is allowed, and
+        // bodies above the old 32 KiB cap are now accepted.
         let boundary = provide { Registry.Sqlite(path) } {
             Registry.publish(r_publish(
                 R_REQ_E,
@@ -590,7 +567,7 @@ test "registry validates bounds, UUIDs, roles and scope shape" {
                 0,
                 "Boundary",
                 "",
-                "x".repeat(32768),
+                "x".repeat(32769),
                 r_roles_verify(),
                 [],
             ))?
@@ -601,7 +578,7 @@ test "registry validates bounds, UUIDs, roles and scope shape" {
         let body = provide { Registry.Sqlite(path) } {
             Registry.version(R_SKILL_2, 1)?
         }
-        assert body.markdown.len() == 32768
+        assert body.markdown.len() == 32769
 
         let unknown_skill = false
         try {

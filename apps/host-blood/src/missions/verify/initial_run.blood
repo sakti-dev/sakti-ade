@@ -194,7 +194,7 @@ priv fn vi_append_initial(path: str, run: VerifyInitialRun, delta: str) -> bool 
                 let changed = tx.exec(
                     sql"UPDATE verify_runs SET partial_text=partial_text || ${delta.clone()}
                      WHERE run_id=${run.run.clone()} AND state='running'
-                       AND length(CAST(partial_text AS BLOB)) + ${delta.len().to_i64()}<=32768",
+                       AND length(CAST(partial_text AS BLOB)) + ${delta.len().to_i64()}<=16777216",
                 )?
                 changed == 1i64
             })?

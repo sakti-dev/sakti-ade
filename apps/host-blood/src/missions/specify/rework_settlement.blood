@@ -395,8 +395,8 @@ priv fn rw_validate_graph_tx(
     build_id: str,
     slices: Vec<LeaderControlSlice>,
 ) -> Result<(), str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    if slices.is_empty() || slices.len() > 64u64 { return .Err("verify_invalid_graph".clone()) }
-    if rw_encode_rework_graph(slices.clone()).len() > 32768u64 {
+    if slices.is_empty() || slices.len() > 512u64 { return .Err("verify_invalid_graph".clone()) }
+    if rw_encode_rework_graph(slices.clone()).len() > 524_288u64 {
         return .Err("verify_invalid_graph".clone())
     }
     let projects = lc_mission_projects(tx, mission_id)?

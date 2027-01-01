@@ -137,10 +137,14 @@ test "install: idempotent request and source identity, pinned support reads surv
         } {
             let _ = Registry.set_enabled_current(first.skill_id, true)?
             let reply = verify_skill_tool("skill.read",
+                r#"{"name":"fixture-skill"}"#, root, [],
+            )
+            assert reply.ok && reply.result_json.contains("Original body.")
+            assert !reply.result_json.contains("Mirror body")
+            let with_path = verify_skill_tool("skill.read",
                 r#"{"name":"fixture-skill","path":"references/notes.md"}"#, root, [],
             )
-            assert reply.ok && reply.result_json.contains("Original notes.")
-            assert !reply.result_json.contains("Mirror notes")
+            assert !with_path.ok && with_path.result_json.contains("invalid_request")
         }
     }
 }
@@ -320,14 +324,14 @@ test "role glue: Plan and Specify list and read enabled skills by name" {
             )
             (plan_list, specify_list, plan_read, support, verify)
         }
-        assert replies.0.ok
-        assert replies.0.result_json.contains("role-skill")
-        assert replies.1.ok
-        assert replies.1.result_json.contains("Role skill.")
+        assert !replies.0.ok
+        assert replies.0.result_json.contains("invalid_request")
+        assert !replies.1.ok
+        assert replies.1.result_json.contains("invalid_request")
         assert replies.2.ok
         assert replies.2.result_json.contains("Role body.")
-        assert replies.3.ok
-        assert replies.3.result_json.contains("Role notes.")
+        assert !replies.3.ok
+        assert replies.3.result_json.contains("invalid_request")
         assert !replies.4.ok
         assert replies.4.result_json.contains("skill_unavailable")
     }

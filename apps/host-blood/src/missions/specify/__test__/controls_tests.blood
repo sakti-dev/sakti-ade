@@ -71,7 +71,7 @@ CREATE TABLE specify_turns(
  selection TEXT NOT NULL,
  revision_at_submit INTEGER NOT NULL,
  state TEXT NOT NULL CHECK(state IN ('queued','running','completed','failed','cancelled','interrupted')),
- reply TEXT NOT NULL DEFAULT '' CHECK(length(CAST(reply AS BLOB)) <= 32768),
+ reply TEXT NOT NULL DEFAULT '' CHECK(length(CAST(reply AS BLOB)) <= 16777216),
  error TEXT,
  cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
  dispatch_evidence TEXT CHECK(dispatch_evidence IN ('not_dispatched','dispatched')),

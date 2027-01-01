@@ -1,6 +1,6 @@
 namespace host_blood.skills
 
-priv const SKILL_MARKDOWN_LIMIT: u64 = 32768
+priv const SKILL_MARKDOWN_LIMIT: u64 = 16_777_216
 priv const SKILL_NAME_LIMIT: u64 = 128
 priv const SKILL_DESCRIPTION_LIMIT: u64 = 1024
 
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS blood_skill_versions (
     revision INTEGER NOT NULL CHECK(revision >= 1),
     name TEXT NOT NULL CHECK(length(name) > 0 AND length(CAST(name AS BLOB)) <= 128),
     description TEXT NOT NULL CHECK(length(CAST(description AS BLOB)) <= 1024),
-    markdown TEXT NOT NULL CHECK(length(CAST(markdown AS BLOB)) <= 32768),
+    markdown TEXT NOT NULL CHECK(length(CAST(markdown AS BLOB)) <= 16777216),
     roles_json TEXT NOT NULL CHECK(json_valid(roles_json)),
     project_ids_json TEXT NOT NULL CHECK(json_valid(project_ids_json)),
     PRIMARY KEY(skill_id, revision),

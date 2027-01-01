@@ -38,7 +38,7 @@ pub fn role_spec(role: AgentRole) -> RoleSpec {
                 "manage_script", "script.manage",
             ],
             default_timeout_ms: 900_000u64,
-            shell_allowed: true,
+            shell_allowed: false,
         },
         .Specify => RoleSpec {
             role: .Specify,
@@ -135,7 +135,7 @@ pub fn role_spec(role: AgentRole) -> RoleSpec {
                 "read_skill", "manage_script", "script.manage",
             ],
             default_timeout_ms: 900_000u64,
-            shell_allowed: true,
+            shell_allowed: false,
         },
         .Explore => RoleSpec {
             role: .Explore,
@@ -166,7 +166,7 @@ pub fn role_spec(role: AgentRole) -> RoleSpec {
                 "read_skill", "manage_script", "script.manage", "subagent.run",
             ],
             default_timeout_ms: 900_000u64,
-            shell_allowed: true,
+            shell_allowed: false,
         },
         .Onboarding => RoleSpec {
             role: .Onboarding,

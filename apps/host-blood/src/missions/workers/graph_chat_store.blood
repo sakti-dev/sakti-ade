@@ -626,7 +626,7 @@ pub fn update_graph_chat(path: str, owner: GraphChatOwner, sequence: u64, delta:
                     sql"UPDATE blood_graph_chat_messages SET reply=reply || ${delta.clone()},status=$status
                         WHERE attempt_id=${owner.attempt.clone()} AND generation=$generation AND seq=$sequence_i64
                           AND status='dispatching'
-                          AND length(CAST(reply AS BLOB)) + $delta_len <= 32768",
+                          AND length(CAST(reply AS BLOB)) + $delta_len <= 16777216",
                 )?
                 if changed != 1i64 { return false }
                 if !delta.is_empty() {

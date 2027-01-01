@@ -118,13 +118,13 @@ priv fn cc_count(path: str, query: str) -> u64 needs { std.sys.Fs, std.sys.Clock
     }
 }
 
-test "leader message parser enforces chat limits and strict shape" {
-    let max = "a".repeat(8192)
+test "leader message parser enforces chat limits and tolerates extra fields" {
+    let max = "a".repeat(65_536)
     let accepted = host_blood.missions.specify.parse_leader_message(
         "{\"slice_id\":\"slice-1\",\"text\":${std.json.encode(max)}}",
     )
     assert accepted is .Some(_)
-    let too_long = "a".repeat(8193)
+    let too_long = "a".repeat(65_537)
     assert host_blood.missions.specify.parse_leader_message(
         "{\"slice_id\":\"slice-1\",\"text\":${std.json.encode(too_long)}}",
     ) is .None
@@ -136,7 +136,7 @@ test "leader message parser enforces chat limits and strict shape" {
     ) is .None
     assert host_blood.missions.specify.parse_leader_message(
         "{\"slice_id\":\"slice-1\",\"text\":\"ok\",\"extra\":1}",
-    ) is .None
+    ) is .Some(_)
 }
 
 test "worker message queues once per attempt and replays exactly" {

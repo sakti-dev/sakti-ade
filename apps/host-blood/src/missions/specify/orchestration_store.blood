@@ -162,7 +162,7 @@ priv fn publish_orchestration(
     }
     let _ = host_blood.db.sql_exec_tx(tx,
         "UPDATE specify_turns SET reply=reply || ?1 WHERE mission_id=?2 AND turn_id=?3
-         AND state='running' AND length(CAST(reply || ?1 AS BLOB)) <= 32768",
+         AND state='running' AND length(CAST(reply || ?1 AS BLOB)) <= 16777216",
         [sql.text(notice), sql.text(mission_id), sql.text(turn.turn_id)],
     )?
     discard_orchestration(tx, turn.turn_id)?

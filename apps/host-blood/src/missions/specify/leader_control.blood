@@ -30,7 +30,6 @@ CREATE TABLE IF NOT EXISTS blood_leader_rework_outcomes (
 """
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
 pub struct LeaderControlSlice {
     pub id: str,
     pub project_id: str,
@@ -41,7 +40,6 @@ pub struct LeaderControlSlice {
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
 pub struct LeaderControlHandoffTodo {
     pub id: str,
     pub text: str,
@@ -49,7 +47,6 @@ pub struct LeaderControlHandoffTodo {
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
 pub struct LeaderControlHandoff {
     pub step_id: str,
     pub objective: str,
@@ -60,13 +57,11 @@ pub struct LeaderControlHandoff {
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
 pub struct LeaderControlLaunch {
     pub handoffs: Vec<LeaderControlHandoff>,
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
 pub struct LeaderControlPreLaunch {
     pub mode: str,
     pub slices: Vec<LeaderControlSlice>,
@@ -74,19 +69,16 @@ pub struct LeaderControlPreLaunch {
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
 pub struct LeaderControlEvidenceArgs {
     pub summary: str,
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
 pub struct LeaderControlReworkArgs {
     pub slices: Vec<LeaderControlSlice>,
 }
 
 @derive(std.Json)
-@std.Json(deny_unknown_fields)
 pub struct LeaderControlFreezeArgs {
     pub step_id: str,
     pub paths: Vec<str>,
@@ -872,7 +864,7 @@ pub fn orchestration_launch(
                     return .Ok(LcPreparedLaunch { launch_json: launch_json, need_freeze: mode == "max" })
                 }
                 // Pre-orchestration launch payload: {mode, slices, frozen_contracts?}.
-                if args_json.len() > 32_768u64 { return .Err("graph_invalid".clone()) }
+                if args_json.len() > 524_288u64 { return .Err("graph_invalid".clone()) }
                 let pre = match try std.json.decode<LeaderControlPreLaunch>(args_json.clone()) {
                     .Ok(value) => value,
                     .Err(_) => return .Err("invalid_launch".clone()),
@@ -1020,9 +1012,9 @@ priv fn lc_validate_rework_graph(
     turn_id: str,
     slices: Vec<LeaderControlSlice>,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
-    if slices.is_empty() || slices.len() > 64u64 { return .Err("invalid_rework".clone()) }
+    if slices.is_empty() || slices.len() > 512u64 { return .Err("invalid_rework".clone()) }
     let raw = std.json.encode(slices.clone())
-    if raw.len() > 32768u64 { return .Err("invalid_rework".clone()) }
+    if raw.len() > 524_288u64 { return .Err("invalid_rework".clone()) }
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
         return .Err("leader_state_unavailable".clone())
     }

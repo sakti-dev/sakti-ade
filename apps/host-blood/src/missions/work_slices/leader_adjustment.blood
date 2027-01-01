@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS leader_adjustment_messages (
 CREATE TABLE IF NOT EXISTS leader_adjustments (
     turn_id TEXT PRIMARY KEY REFERENCES leader_adjustment_messages(turn_id),
     build_id TEXT NOT NULL REFERENCES lifecycle_state(build_id),
-    arguments TEXT NOT NULL CHECK(json_valid(arguments) AND length(CAST(arguments AS BLOB))<=32768),
+    arguments TEXT NOT NULL CHECK(json_valid(arguments) AND length(CAST(arguments AS BLOB))<=16777216),
     bindings TEXT NOT NULL CHECK(json_valid(bindings)),
     expected_version INTEGER NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('holding','applied','approval_required','stale')),
@@ -1004,7 +1004,7 @@ pub fn leader_adjustment_submit(
     args_json: str,
     ts_ms: u64,
 ) -> Result<str, LeaderAdjustmentError> needs { std.sys.Fs, std.sys.Clock } {
-    if args_json.len() > 32768u64 { return .Ok("{\"error\":\"invalid_adjustment\"}") }
+    if args_json.len() > 16_777_216u64 { return .Ok("{\"error\":\"invalid_adjustment\"}") }
     let proposal = match try std.json.decode<LeaderAdjustmentProposal>(args_json.clone()) {
         .Ok(value) => value,
         .Err(_) => return .Ok("{\"error\":\"invalid_adjustment\"}"),
