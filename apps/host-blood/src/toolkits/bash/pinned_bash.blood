@@ -58,13 +58,19 @@ pub fn run_readonly_bash_tool(
         can_write: false,
     }
     let auth = authorize(scope, project_id, mount.clone(), Request {
-        command: args.command,
+        command: args.command.clone(),
         cwd: args.cwd,
         timeout_ms: args.timeout_ms,
     }, true) catch {
-        err => return host_blood.toolkits.codemode.ToolReply {
-            ok: false,
-            result_json: "{\"code\":${std.json.encode(BashError.code(err))},\"message\":${std.json.encode(BashError.message(err))}}",
+        err => {
+            let msg = match err {
+                .InvalidRequest => invalid_bash_request_message(args.command.clone(), args.timeout_ms).unwrap_or(BashError.message(err)),
+                _ => BashError.message(err),
+            }
+            return host_blood.toolkits.codemode.ToolReply {
+                ok: false,
+                result_json: "{\"code\":${std.json.encode(BashError.code(err))},\"message\":${std.json.encode(msg)}}",
+            }
         },
     }
     let receipt_res: Result<Receipt, BashError> = try {

@@ -442,22 +442,47 @@ priv fn lab_error(e: host_blood.toolkits.workspace.Error) -> BashError {
     }
 }
 
-/// A command is a bounded script string: nonempty, at most 16 KiB, and no control characters
-/// other than tab or newline. `timeout_ms` defaults to 120 s and accepts 1000..=600000.
-priv fn lab_validate_command(command: str, timeout_ms: Option<u64>) -> u64 fails { BashError } {
-    if command.is_empty() || command.len() > MAX_BASH_COMMAND_BYTES || command.trim().is_empty() {
-        fail .InvalidRequest
+priv fn hex_byte_2(code: u32) -> str {
+    let digits = "0123456789abcdef"
+    let hi = ((code >> 4u32) & 0xfu32).to_u64()
+    let lo = (code & 0xfu32).to_u64()
+    let out = ""
+    std.text.push_scalar(mut out, digits.byte(hi).to_u32())
+    std.text.push_scalar(mut out, digits.byte(lo).to_u32())
+    out
+}
+
+/// Return a specific actionable message when `command` or `timeout_ms` fails
+/// basic validation, or `.None` when both are well-formed.
+pub fn invalid_bash_request_message(command: str, timeout_ms: Option<u64>) -> Option<str> {
+    if command.is_empty() || command.trim().is_empty() {
+        return .Some("Bash command must be nonempty.")
+    }
+    if command.len() > MAX_BASH_COMMAND_BYTES {
+        return .Some("Bash command exceeds the 16 KiB limit.")
     }
     for c in command.chars() {
         if (c < 32u32 || (c >= 127u32 && c <= 159u32)) && c != 9u32 && c != 10u32 {
-            fail .InvalidRequest
+            if c == 8u32 {
+                return .Some("Command contains backspace control character (0x08). In JS strings, double-escape regex backslashes (\\\\b, \\\\s, \\\\() or use String.raw.")
+            }
+            return .Some("Command contains disallowed control character (0x${hex_byte_2(c)}); only tab and newline are permitted.")
         }
     }
     let timeout = timeout_ms ?? DEFAULT_BASH_TIMEOUT_MS
     if timeout < MIN_BASH_TIMEOUT_MS || timeout > MAX_BASH_TIMEOUT_MS {
+        return .Some("Bash timeout_ms must be between 1000 and 600000 ms.")
+    }
+    .None
+}
+
+/// A command is a bounded script string: nonempty, at most 16 KiB, and no control characters
+/// other than tab or newline. `timeout_ms` defaults to 120 s and accepts 1000..=600000.
+priv fn lab_validate_command(command: str, timeout_ms: Option<u64>) -> u64 fails { BashError } {
+    if invalid_bash_request_message(command, timeout_ms).is_some() {
         fail .InvalidRequest
     }
-    timeout
+    timeout_ms ?? DEFAULT_BASH_TIMEOUT_MS
 }
 
 /// Resolve one optional request cwd to a canonical worktree-relative directory. Empty and `.`

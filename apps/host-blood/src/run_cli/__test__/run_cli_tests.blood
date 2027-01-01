@@ -328,3 +328,23 @@ test "merge_codemode_events drops outer sakti_codemode wrappers when inner tool 
     assert without_inner.total_tool_calls == 1u64
     assert without_inner.events.len() == 1u64
 }
+
+test "sandbox_tool_reply returns specific diagnostic for backspace control character in bash command" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("sakti-cli-bash-ctrl-")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let scope = host_blood.contracts.RunScope { mission_id: "m1", attempt_id: "a1" }
+        let r = host_blood.run_cli.sandbox_tool_reply(
+            dir.path(), scope,
+            host_blood.toolkits.codemode.ToolCall {
+                call_id: 1u64, name: "bash",
+                args_json: "{\"command\":\"rg '\\bfoo' src\"}",
+            },
+        )
+        let .Some(reply) = r else { assert false; return }
+        assert !reply.ok
+        assert reply.result_json.contains("\"code\":\"invalid_request\"")
+        assert reply.result_json.contains("0x08")
+        assert reply.result_json.contains("double-escape")
+    }
+}

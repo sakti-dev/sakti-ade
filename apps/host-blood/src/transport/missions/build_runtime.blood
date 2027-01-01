@@ -67,7 +67,7 @@ priv fn build_tick(path: str, recover: bool) -> i32 needs {
             host_blood.projects.onboarding.Review.Git, host_blood.missions.workers.WorkerDraftRoot(data_dir),
             host_blood.projects.onboarding.Worktree.Host,
             host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), data_dir.clone(), cwd),
-            host_blood.missions.workers.WorkerAccess(claim), host_blood.toolkits.workspace.Files.Host,
+            host_blood.missions.workers.LayeredWorkerAccess(store_root.clone(), claim), host_blood.toolkits.workspace.Files.Host,
             host_blood.missions.workers.LayeredWorkerTools(store_root.clone(), claim),
             host_blood.toolkits.codemode.NoCancellation,
             host_blood.toolkits.codemode.DurableRuntime(helper, path, .Worker), host_blood.agents.Granted,
