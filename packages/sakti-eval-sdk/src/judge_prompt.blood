@@ -1,7 +1,7 @@
 namespace sakti_eval_sdk
 
-pub const JUDGE_MAX_RAW_PROMPT_BYTES: u64 = 131_072u64
-pub const JUDGE_MAX_ENCODED_PROMPT_BYTES: u64 = 262_144u64
+pub const JUDGE_MAX_RAW_PROMPT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const JUDGE_MAX_ENCODED_PROMPT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -146,8 +146,8 @@ priv fn truncate_for_judge(text: str, max_bytes: u64) -> str {
     "${head}\n[truncated ${dropped} bytes]"
 }
 
-/// Builds a nonce-delimited, JSON-escaped judge prompt obeying both the
-/// raw `128 KiB` bound and Vibe's post-encode `262_144` byte prompt bound.
+/// Builds a nonce-delimited, JSON-escaped judge prompt matching Vibe ACP's
+/// `MAX_PROMPT_BYTES` (16 MiB) ceiling so full tool args and transcripts reach the Judge intact.
 pub fn build_judge_prompt(req: JudgeRequest, nonce: str) -> str {
     let rendered = eval_trace.format_trace(req.trace.clone())
     let skill_section: str = match req.skill_name.clone() {
@@ -167,7 +167,7 @@ pub fn build_judge_prompt(req: JudgeRequest, nonce: str) -> str {
     let bounded_trace = truncate_for_judge(rendered, budget)
     let escaped = std.json.encode(bounded_trace)
     let prompt = "${header}<TRANSCRIPT_${nonce}>\n${escaped}\n</TRANSCRIPT_${nonce}>"
-    // Guard against double-JSON-escape expansion past Vibe's 262_144 B cap.
+    // Guard against double-JSON-escape expansion past Vibe's 16 MiB MAX_PROMPT_BYTES cap.
     let encoded_len = std.json.encode(prompt.clone()).len()
     if encoded_len > JUDGE_MAX_ENCODED_PROMPT_BYTES {
         let shrunk_budget = budget / 2u64
