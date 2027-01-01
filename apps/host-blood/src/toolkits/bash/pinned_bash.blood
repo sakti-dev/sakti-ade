@@ -119,6 +119,7 @@ priv fn pinned_frozen_base_path(
     pin: str,
 ) -> Option<str> needs {
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     let data_dir = match std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") {
         .Some(v) if !v.trim().is_empty() => v.trim(),
@@ -178,6 +179,7 @@ pub fn run_pinned_ro_bash_tool(
     args_json: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     let pin = ps_pinned_commit(tree.clone()) catch {
         err => return pinned_bash_err(Error.code(err), Error.message(err)),

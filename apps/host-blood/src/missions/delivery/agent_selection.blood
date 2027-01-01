@@ -36,6 +36,7 @@ pub fn inherited_selection(config: host_blood.contracts.Configuration) -> host_b
 /// accepted launch. Worker identity and instructions come from that launch.
 pub fn inherited_worker_plan(path: str, build: str, slice: str, project: str) -> Option<InheritedWorkerPlan> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let plan = try {
@@ -96,7 +97,7 @@ pub fn inherited_worker_plan(path: str, build: str, slice: str, project: str) ->
 }
 
 /// Adopted builds without a binding keep their original managed defaults.
-pub fn build_selections(path: str, build_id: str) -> BuildSelections needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn build_selections(path: str, build_id: str) -> BuildSelections needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let selections = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

@@ -2,6 +2,7 @@ namespace host_blood
 
 priv fn dispatch_legacy_merge_publication(path: str) -> i32 needs {
     WorkerRecoveryStop, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    std.sys.Random,
 } {
     if !(merge_enabled() || multi_enabled()) || WorkerRecoveryStop.requested() != 0u8 { return 0 }
     let root = host_blood.toolkits.codemode.artifacts_data_root() ?? return 0
@@ -24,6 +25,7 @@ priv fn drive_legacy_merge(
     host_blood.toolkits.codemode.Cancellation, host_blood.missions.MergeAssessmentEvidence,
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    std.sys.Random,
 } {
     if job.recovering { return recover_legacy_merge(path, job) }
     for index in 0..job.authority.members.len() {
@@ -97,6 +99,7 @@ priv fn drive_legacy_merge(
 priv fn recover_legacy_merge(path: str, job: host_blood.missions.merge.MergeAssessmentJob) -> i32 needs {
     host_blood.toolkits.codemode.Cancellation, host_blood.missions.MergeAssessmentEvidence,
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    std.sys.Random,
 } {
     let outstanding = host_blood.missions.merge.legacy_outstanding_merge(path, job) catch {
         host_blood.missions.merge.MergeAssessmentJournalError.Stale => return quarantine_legacy_publication(path, job),
@@ -137,7 +140,7 @@ priv fn legacy_receipt(receipts: Vec<host_blood.missions.MergeReceipt>, project:
 priv fn finish_legacy_publication(
     path: str, job: host_blood.missions.merge.MergeAssessmentJob, project: Option<str>,
     end: host_blood.missions.merge.LegacyMergeEnd,
-) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+) -> i32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     match try host_blood.missions.merge.legacy_finish_merge(path, job, project, end) {
         .Ok(_) => 1,
         .Err(.Stale) => quarantine_legacy_publication(path, job),
@@ -147,6 +150,7 @@ priv fn finish_legacy_publication(
 
 priv fn quarantine_legacy_publication(path: str, job: host_blood.missions.merge.MergeAssessmentJob) -> i32 needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     host_blood.missions.merge.quarantine_legacy_merge(path, job) ?? return -1
     1

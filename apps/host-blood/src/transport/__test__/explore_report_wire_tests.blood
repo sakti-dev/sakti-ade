@@ -64,19 +64,19 @@ priv struct ErwErrorReply {
     pub body: ErwErrorBody,
 }
 
-priv fn erw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn erw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn erw_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn erw_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn erw_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn erw_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     erw_exec(path, ERW_SCHEMA)?
     erw_exec_params(path, "INSERT INTO mission_approvals(mission_id) VALUES (?)", [
         sql.text(ERW_MISSION),
@@ -145,7 +145,7 @@ priv fn erw_route_id() -> str {
     "/v1/missions/${ERW_ROUTE_ID}/explore-reports"
 }
 
-priv fn erw_call(method: str, path: str, text: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn erw_call(method: str, path: str, text: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     explore_report_route(IrohRoute { method: method.clone(), path: path.clone() }, text)
 }
 
@@ -160,7 +160,7 @@ priv fn erw_error(reply: str) -> (u16, str) fails { std.json.Bad } {
 }
 
 test "Explore report wire attaches, replays, and maps refusals" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("explore-report-wire")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -201,7 +201,7 @@ test "Explore report wire attaches, replays, and maps refusals" {
 }
 
 test "Explore report wire rejects non-strict payloads and malformed ids" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("explore-report-wire-strict")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

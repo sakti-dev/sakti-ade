@@ -78,7 +78,7 @@ priv struct SnapshotDigestRow {
 /// touching the row again; a reused request ID with another payload or Build
 /// fails. Every authority, state and operation-receipt check shares one
 /// immediate writer transaction.
-pub layer BuildRetries.Sqlite(db_path: str): BuildRetries needs { std.sys.Fs, std.sys.Clock } {
+pub layer BuildRetries.Sqlite(db_path: str): BuildRetries needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn retry(mission_id: str, request: RetryBuildRequest) -> RetryAccepted fails { RetryError } {
         retry_build_db(db_path, mission_id, request) catch {
             RetryError.InvalidRequest => fail .InvalidRequest,
@@ -143,7 +143,7 @@ priv struct RetryProjectJsonRow {
 
 priv fn retry_build_db(
     path: str, mission_id: str, request: RetryBuildRequest,
-) -> RetryAccepted needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, RetryError } {
+) -> RetryAccepted needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, RetryError } {
     if !host_blood.missions.specify.valid_uuid(mission_id.clone())
         || !host_blood.missions.specify.valid_uuid(request.request_id.clone())
         || !host_blood.missions.specify.valid_uuid(request.expected_build_id.clone())
@@ -331,7 +331,7 @@ priv fn retry_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails
     count > 0i64
 }
 
-pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random } {
     fn admission(mission_id: str, request: Request) -> Admission fails { Error } {
         store_admission(db_path, mission_id, request) catch {
             Error.InvalidRequest => fail .InvalidRequest,
@@ -370,7 +370,7 @@ pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Process,
 
 // --- Admission --------------------------------------------------------------
 
-priv fn store_admission(path: str, mission_id: str, request: Request) -> Admission needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_admission(path: str, mission_id: str, request: Request) -> Admission needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     if !valid_request(request) {
         fail Error.InvalidRequest
     }
@@ -410,6 +410,7 @@ priv fn store_admission(path: str, mission_id: str, request: Request) -> Admissi
 /// that keeps one Build per Mission.
 priv fn store_authorize(path: str, mission_id: str, request: Request, prepared: Prepared, base_commit: str, build_id: str) -> Authorization needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, Error } {
     if !host_blood.missions.specify.valid_uuid(build_id) {
         fail Error.StoreUnavailable
@@ -524,7 +525,7 @@ priv fn store_snapshot_digest_tx(
 
 // --- Reads ------------------------------------------------------------------
 
-priv fn store_current(path: str, mission_id: str) -> Option<Authorization> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_current(path: str, mission_id: str) -> Option<Authorization> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<Authorization> {
@@ -535,7 +536,7 @@ priv fn store_current(path: str, mission_id: str) -> Option<Authorization> needs
 
 /// Pick the oldest Blood authorization whose slice can still be claimed.
 /// The admission row distinguishes it from authorizations owned by the Rust runner.
-pub fn next_pending(path: str) -> Option<Authorization> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn next_pending(path: str) -> Option<Authorization> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     store_require_existing(path)?
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

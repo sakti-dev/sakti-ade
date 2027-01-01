@@ -633,7 +633,7 @@ pub fn approval_session_granted(
     path: str,
     lease: ApprovalLease,
     ticket: ApprovalTicket,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     if !approval_lease_valid(lease) || !approval_ticket_valid(ticket) {
         fail .InvalidRequest
     }
@@ -863,7 +863,7 @@ pub fn pending_turn_approval(
     scope: ConversationScope,
     conversation_id: str,
     turn_id: str,
-) -> Option<ApprovalCard> needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+) -> Option<ApprovalCard> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -1121,7 +1121,7 @@ enum DecisionTxn {
 
 /// Register one Host-issued live lease. Returns `true` for a fresh lease and
 /// `false` for an exact replay; a changed or already closed lease conflicts.
-pub fn open_approval_lease(path: str, lease: ApprovalLease) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+pub fn open_approval_lease(path: str, lease: ApprovalLease) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     if !approval_lease_valid(lease) {
         fail .InvalidRequest
     }
@@ -1383,7 +1383,7 @@ pub fn decide_approval(
     path: str,
     approval_id: str,
     request: ApprovalDecisionRequest,
-) -> ApprovalDecisionResponse needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+) -> ApprovalDecisionResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     let response = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             provide { ReceiptOnlyApprovalAuthority } { decide_live_approval(path, approval_id, request)? }
@@ -1599,7 +1599,7 @@ pub fn resolve_approval(
     lease_id: str,
     approval_id: str,
     action: ApprovalAction,
-) -> ApprovalResolution needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+) -> ApprovalResolution needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     if !approval_valid_text(lease_id, APPROVAL_ID_LIMIT)
         || !approval_uuid(approval_id)
         || !approval_valid_text(action.tool, APPROVAL_TOOL_LIMIT)
@@ -1675,7 +1675,7 @@ pub fn resolve_approval(
 
 /// Whether the shared receipt for `approval_id` has left `pending`, or is
 /// missing. Used by a wait lifecycle that polls the durable decision row.
-pub fn approval_receipt_resolved(path: str, approval_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+pub fn approval_receipt_resolved(path: str, approval_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     if !approval_uuid(approval_id) {
         fail .InvalidRequest
     }
@@ -1695,7 +1695,7 @@ pub fn approval_receipt_resolved(path: str, approval_id: str) -> bool needs { st
 }
 
 /// Retire one still-pending staged ticket without granting admission.
-pub fn interrupt_approval(path: str, approval_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+pub fn interrupt_approval(path: str, approval_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     if !approval_uuid(approval_id) {
         fail .InvalidRequest
     }
@@ -1742,7 +1742,7 @@ pub fn interrupt_approval(path: str, approval_id: str) -> bool needs { std.sys.F
 pub fn clear_approval_session_grants(
     path: str,
     mission_id: str,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     if !approval_valid_text(mission_id, APPROVAL_ID_LIMIT) {
         fail .InvalidRequest
     }
@@ -1762,7 +1762,7 @@ pub fn clear_approval_session_grants(
 }
 
 /// Close one live lease, interrupt its pending receipts and clear their pause.
-pub fn close_approval_lease(path: str, lease_id: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+pub fn close_approval_lease(path: str, lease_id: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     if !approval_valid_text(lease_id, APPROVAL_ID_LIMIT) {
         fail .InvalidRequest
     }
@@ -1781,7 +1781,7 @@ pub fn close_approval_lease(path: str, lease_id: str) -> u64 needs { std.sys.Fs,
 }
 
 /// A restarted Host has no live approval waiters from its previous process.
-pub fn recover_approval_leases(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+pub fn recover_approval_leases(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     let now = host_blood.util.now_ms().to_i64()
     let _ = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -1812,7 +1812,7 @@ pub fn close_approval_turn(
     scope: ConversationScope,
     conversation_id: str,
     turn_id: str,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     close_approval_owner(path, scope, conversation_id, turn_id, .None)?
 }
 
@@ -1823,7 +1823,7 @@ pub fn close_approval_script(
     conversation_id: str,
     turn_id: str,
     script_id: str,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     if !approval_valid_text(script_id, APPROVAL_ID_LIMIT) { fail .InvalidRequest }
     close_approval_owner(path, scope, conversation_id, turn_id, .Some(script_id.clone()))?
 }
@@ -1834,7 +1834,7 @@ priv fn close_approval_owner(
     conversation_id: str,
     turn_id: str,
     script_id: Option<str>,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { ApprovalError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ApprovalError } {
     if !approval_valid_text(conversation_id, APPROVAL_ID_LIMIT)
         || !approval_valid_text(turn_id, APPROVAL_ID_LIMIT)
     {

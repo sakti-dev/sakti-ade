@@ -61,7 +61,7 @@ priv fn wcr_optional_text(rows: sql.Rows, ordinal: u64, column: u64) -> Option<s
 pub fn worker_coordination_live(
     db_path: str,
     run: host_blood.missions.workers.CoordinationRun,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !wcr_valid_run(run.clone()) { return false }
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) { return false }
     match try {
@@ -117,7 +117,7 @@ pub fn worker_coordination_live(
 pub fn worker_completion_witness(
     db_path: str,
     run: host_blood.missions.workers.CoordinationRun,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !wcr_valid_run(run.clone()) { return .None }
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) { return .None }
     match try {
@@ -151,6 +151,7 @@ pub fn worker_completed_diff(
 ) -> Option<host_blood.missions.work_slices.ResultDiff> needs {
     host_blood.projects.Store,
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.sys.Random,
 } {
     let run = coordination_run_for_claim(claim.clone())
     let .Some(commit) = worker_completion_witness(db_path, run) else { return .None }
@@ -185,6 +186,7 @@ pub fn worker_completed_outcome(
 ) -> host_blood.missions.work_slices.Outcome needs {
     host_blood.projects.Store,
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.sys.Random,
 } {
     match worker_completed_diff(db_path, claim) {
         .Some(diff) => .Finished(diff),
@@ -211,6 +213,7 @@ pub layer WorkerCoordinationDispatcher(
     host_blood.toolkits.codemode.ToolDispatcher,
     host_blood.missions.workers.Checkpoint,
     std.sys.Clock, std.sys.Fs,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
@@ -241,6 +244,7 @@ pub layer WorkerCoordinationCallFence(
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher,
     std.sys.Clock, std.sys.Fs,
+    std.sys.Random,
 } {
     // One dispatcher instance per script. Only worker.complete can publish
     // the report for this attempt, and the helper dispatches serially.
@@ -283,6 +287,7 @@ pub layer WorkerCoordinationRuntime(
     run: host_blood.missions.workers.CoordinationRun,
 ): host_blood.toolkits.codemode.Runtime needs {
     host_blood.toolkits.codemode.Runtime, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn execute(
         script: host_blood.toolkits.codemode.Script,

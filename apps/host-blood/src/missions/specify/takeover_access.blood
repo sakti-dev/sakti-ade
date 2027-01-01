@@ -100,6 +100,7 @@ pub fn effective_takeover_permission_mode(
     build_id: str,
 ) -> Result<host_blood.contracts.PermissionMode, TakeoverAccessError> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if !(std.sys.Fs.exists(db_path) ?? false) { return .Err(.Unavailable) }
     let outcome = try {
@@ -157,6 +158,7 @@ pub fn resolve_takeover_mount(
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     let .Some(slice_id) = takeover_slice_selector(project_id.clone()) else {
         return .Err(.InvalidSelector)
@@ -261,6 +263,7 @@ pub fn active_takeover_mounts(
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     let grant = match current_leader_grant(db_path.clone(), scope.mission_id.clone(), scope.attempt_id.clone()) {
         .Ok(value) => value,
@@ -335,6 +338,7 @@ pub layer TakeoverAccess(db_path: str): host_blood.toolkits.workspace.Access nee
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     fn mount(
         scope: host_blood.contracts.RunScope,
@@ -461,6 +465,7 @@ priv fn ta_read_takeover(
     slice_id: str,
 ) -> Result<Option<TaTakeover>, TakeoverAccessError> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) { return .Err(.Unavailable) }
     let rows = try {
@@ -490,6 +495,7 @@ priv fn ta_pin_status(
     worktree: host_blood.missions.workers.TakeoverWorktree,
 ) -> Result<bool, TakeoverAccessError> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if !(std.sys.Fs.exists(db_path) ?? false) { return .Err(.Unavailable) }
     let result = try {
@@ -550,6 +556,7 @@ priv fn ta_pin_worktree(
     worktree: host_blood.missions.workers.TakeoverWorktree,
 ) -> () needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { TakeoverAccessError } {
     let now = (std.sys.Clock.now() / 1_000_000u64).to_i64()
     try {

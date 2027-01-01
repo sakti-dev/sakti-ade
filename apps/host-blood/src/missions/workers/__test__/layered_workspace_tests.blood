@@ -153,6 +153,7 @@ test "parallel Workers share one FrozenBase, isolate edits/undo, fork retries, c
 
 priv layer LayeredEditingAdapter(store_root: str, attempt_id: str): host_blood.agents.Adapter needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, workspace_layer.XattrBridge,
+    std.sys.Random,
 } {
     fn resolve(selection: host_blood.contracts.Selection) -> host_blood.contracts.Selection fails { host_blood.agents.AdapterError } {
         selection.clone()

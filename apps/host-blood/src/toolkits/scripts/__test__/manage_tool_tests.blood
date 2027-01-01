@@ -320,7 +320,7 @@ priv fn mt_scope(mission_id: str, attempt_id: str) -> host_blood.contracts.RunSc
     }
 }
 
-priv fn mt_schema(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mt_schema(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(SCRIPT_RUN_SQLITE_SCHEMA)?
     }

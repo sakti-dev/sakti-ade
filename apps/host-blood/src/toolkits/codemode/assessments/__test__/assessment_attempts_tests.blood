@@ -35,13 +35,13 @@ priv layer AssessmentAttemptsFixtureOwner: AssessmentSubmissionOwner needs { std
     }
 }
 
-priv fn aa_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn aa_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }
 }
 
-priv fn aa_schema(path: str, parents: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn aa_schema(path: str, parents: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     aa_exec(path.clone(), AA_SCHEMA)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         for parent in parents.view_of() {
@@ -53,13 +53,13 @@ priv fn aa_schema(path: str, parents: Vec<str>) needs { std.sys.Fs, std.sys.Cloc
     }
 }
 
-priv fn aa_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn aa_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(query, [])?
     }
 }
 
-priv fn aa_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn aa_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let loaded: Option<i64> = sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
         let value: i64 = match loaded {

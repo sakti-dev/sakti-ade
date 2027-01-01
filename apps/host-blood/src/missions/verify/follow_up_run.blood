@@ -27,6 +27,7 @@ priv enum FollowUpPreparationError { Stale, CheckUnavailable, EvidenceIncomplete
 
 priv layer VcFollowUpObserver(path: str, run: VerifyFollowUpRun): host_blood.agents.runtime.AgentObserver needs {
     std.sys.Fs, std.sys.Clock, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Random,
 } {
     fn check_continue(_request_id: str, checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
         if checkpoint == host_blood.agents.runtime.CHECKPOINT_LOOP_TOP && vc_follow_up_stopped(run) {
@@ -170,6 +171,7 @@ priv struct ReceiptRow {
 
 priv fn vc_follow_up_prompt(path: str, run: VerifyFollowUpRun) -> str needs {
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } fails { FollowUpPreparationError } {
     if !vc_inspect_pins(path, run.pins) { fail .Stale }
     if !(std.sys.Fs.exists(path) ?? false) { fail .EvidenceIncomplete }
@@ -212,6 +214,7 @@ priv fn vc_follow_up_prompt(path: str, run: VerifyFollowUpRun) -> str needs {
 
 priv fn vc_prior_check(path: str, tx: sql.Tx, run: VerifyFollowUpRun, specification: str) -> str needs {
     std.sys.Fs, std.sys.Clock, sql.Db,
+    std.sys.Random,
 } fails { FollowUpPreparationError } {
     let .Some(check) = host_blood.missions.build.specification_verification_check(specification) else { return "null" }
     if run.pins.members.len() != 1u64 || !host_blood.missions.specify.valid_verification_check(check) { fail .CheckUnavailable }

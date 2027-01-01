@@ -293,7 +293,7 @@ priv fn dirty_draft_pristine(git: GitTool, root: str) -> bool needs { std.sys.Pr
 
 priv fn save_dirty_proposal(
     path: str, scope: host_blood.contracts.RunScope, witnessed: ManagedDraft, proposal: DirtyCommitProposal,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -352,7 +352,7 @@ priv fn dirty_decision_draft(
 }
 
 /// Reject the exact proposal while the checkout is still untouched.
-pub fn reject_dirty_commit(path: str, mission: str, proposal_id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn reject_dirty_commit(path: str, mission: str, proposal_id: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -379,6 +379,7 @@ pub fn reject_dirty_commit(path: str, mission: str, proposal_id: str) -> () need
 pub fn confirm_dirty_commit(path: str, mission: str, proposal_id: str) -> () needs {
     DraftRoot, host_blood.projects.CheckoutResolver,
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc,
+    std.sys.Random,
 } fails { Error } {
     if !host_mission_id(mission) { fail .InvalidRequest }
     let git = git_tool() ?? fail .CheckoutUnavailable

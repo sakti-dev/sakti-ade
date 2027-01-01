@@ -192,6 +192,7 @@ priv fn wr_preflight(
     path: str, request: WitnessRecoveryRequest,
 ) -> WitnessPreflight needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { WitnessRecoveryError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let result = try {
@@ -290,6 +291,7 @@ pub fn observe_witness_candidate(
     path: str, child_id: str,
 ) -> Option<WitnessCandidate> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { WitnessRecoveryError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let result = try {
@@ -312,6 +314,7 @@ pub fn list_witness_candidates(
     path: str,
 ) -> Vec<WitnessCandidate> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { WitnessRecoveryError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let ids = try {
@@ -342,6 +345,7 @@ pub fn old_attempt_has_no_effects(
     path: str, attempt_id: str,
 ) -> bool needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { WitnessRecoveryError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let result = try {

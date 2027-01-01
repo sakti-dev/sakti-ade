@@ -104,27 +104,27 @@ priv fn rp_request(request_id: str, review_id: str, slices: Vec<host_blood.missi
     }
 }
 
-priv fn rp_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rp_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
 }
 
-priv fn rp_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rp_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
     }
 }
 
-priv fn rp_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rp_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<str> = sql.scalar_opt<str>(statement, [])?
         value
     }
 }
 
-priv fn rp_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rp_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(RP_HOST_SCHEMA)?
         sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
@@ -200,7 +200,7 @@ priv fn rp_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Er
     }
 }
 
-priv fn rp_seed_review(path: str, review_id: str, phase: str, passed: bool) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rp_seed_review(path: str, review_id: str, phase: str, passed: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO blood_multi_reviews(build_id,phase,review_json) VALUES(?,?,?)",
@@ -213,7 +213,7 @@ priv fn rp_seed_review(path: str, review_id: str, phase: str, passed: bool) need
     }
 }
 
-priv fn rp_seed_receipt(path: str, project_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rp_seed_receipt(path: str, project_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO blood_multi_merge_receipts(
@@ -233,7 +233,7 @@ priv fn rp_seed_receipt(path: str, project_id: str) needs { std.sys.Fs, std.sys.
     }
 }
 
-priv fn rp_seed_merge_op(path: str, review_id: str, phase: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rp_seed_merge_op(path: str, review_id: str, phase: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO blood_multi_merge_operations(

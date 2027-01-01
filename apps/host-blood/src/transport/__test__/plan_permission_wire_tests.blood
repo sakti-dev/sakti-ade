@@ -41,19 +41,19 @@ priv struct PpwErrorReply {
     pub body: PpwErrorBody,
 }
 
-priv fn ppw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ppw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn ppw_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ppw_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn ppw_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ppw_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
@@ -65,7 +65,7 @@ priv fn ppw_envelope(method: str, path: str, body: str) -> str {
     "{\"method\":${std.json.encode(method)},\"path\":${std.json.encode(path)},\"body\":${body}}"
 }
 
-priv fn ppw_call(method: str, path: str, text: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn ppw_call(method: str, path: str, text: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     plan_permission_route(IrohRoute { method: method.clone(), path: path.clone() }, text)
 }
 
@@ -80,7 +80,7 @@ priv fn ppw_error(reply: str) -> (u16, str) fails { std.json.Bad } {
 }
 
 test "Plan permission wire defaults, saves, reopens, and leaves Mission and Worker rows alone" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("plan-permission-wire")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -124,7 +124,7 @@ test "Plan permission wire defaults, saves, reopens, and leaves Mission and Work
 }
 
 test "Plan permission wire rejects non-strict payloads and undecodable stored modes" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("plan-permission-wire-strict")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

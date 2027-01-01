@@ -30,6 +30,7 @@ pub layer LeaderScriptTools(
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
     host_blood.toolkits.scripts.ScriptDiscovery, host_blood.toolkits.scripts.ScriptRuns,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {

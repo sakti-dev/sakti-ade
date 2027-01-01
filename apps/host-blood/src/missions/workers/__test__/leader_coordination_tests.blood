@@ -13,7 +13,7 @@ priv fn lc_graph() -> str {
     "{\"mission_id\":\"${LC_MISSION}\",\"build_id\":\"${LC_BUILD}\",\"revision\":1,\"projects\":[],\"slices\":[{\"id\":\"a\",\"title\":\"A\",\"project_id\":\"${LC_PROJECT}\",\"requires\":[],\"reference_ids\":[]},{\"id\":\"b\",\"title\":\"B\",\"project_id\":\"${LC_PROJECT}\",\"requires\":[\"a\"],\"reference_ids\":[]},{\"id\":\"c\",\"title\":\"C\",\"project_id\":\"${LC_PROJECT}\",\"requires\":[\"b\"],\"reference_ids\":[]},{\"id\":\"d\",\"title\":\"D\",\"project_id\":\"${LC_PROJECT}\",\"requires\":[],\"reference_ids\":[]},{\"id\":\"e\",\"title\":\"E\",\"project_id\":\"${LC_PROJECT}\",\"requires\":[\"d\"],\"reference_ids\":[]}]}"
 }
 
-priv fn lc_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lc_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
         sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
@@ -129,7 +129,7 @@ priv fn lc_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error
     }
 }
 
-priv fn lc_query_text(path: str, query: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lc_query_text(path: str, query: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let loaded: Option<str> = sql.scalar_opt<str>(query, [])?
         match loaded {
@@ -139,7 +139,7 @@ priv fn lc_query_text(path: str, query: str) -> str needs { std.sys.Fs, std.sys.
     }
 }
 
-priv fn lc_query_u64(path: str, query: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lc_query_u64(path: str, query: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let loaded: Option<i64> = sql.scalar_opt<i64>(query, [])?
         let value = match loaded {
@@ -150,7 +150,7 @@ priv fn lc_query_u64(path: str, query: str) -> u64 needs { std.sys.Fs, std.sys.C
     }
 }
 
-priv fn lc_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lc_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
         ()
@@ -273,7 +273,7 @@ test "work_slice manage retries through the canonical command and replays" {
     }
 }
 
-priv fn lc_seed_other_for_retry(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lc_seed_other_for_retry(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(
             "UPDATE blood_multi_slices SET state='failed',attempt_id='attempt-e',error_code='worker_failed' WHERE slice_id='e';

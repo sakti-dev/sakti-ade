@@ -68,21 +68,21 @@ priv fn pins_init_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { s
 }
 
 /// Create a database with only the durable Project registry table.
-priv fn pins_schema(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pins_schema(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(PINS_SCHEMA)?
     }
 }
 
 /// Create an empty database with no registry table.
-priv fn pins_empty_db(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pins_empty_db(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script("CREATE TABLE unrelated (id INTEGER)")?
     }
 }
 
 /// Seed one registered Project row.
-priv fn pins_seed(path: str, id: str, name: str, root: str, common: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pins_seed(path: str, id: str, name: str, root: str, common: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",

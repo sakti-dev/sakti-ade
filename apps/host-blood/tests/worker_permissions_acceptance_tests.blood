@@ -27,7 +27,7 @@ priv const REQ_SUCCESSOR: str = "55555555-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const REQ_MISMATCH: str = "66666666-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const REQ_STALE: str = "77777777-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
-priv fn acc_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn acc_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
         sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
@@ -86,7 +86,7 @@ priv fn acc_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Erro
     }
 }
 
-priv fn acc_retire(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn acc_retire(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "UPDATE blood_multi_slices SET state='interrupted',error_code='host_restart',updated_ms=2
@@ -103,7 +103,7 @@ priv fn acc_retire(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Er
     }
 }
 
-priv fn acc_resume(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn acc_resume(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "UPDATE blood_multi_slices SET state='running',error_code=NULL,attempt_id=?,updated_ms=3
@@ -125,7 +125,7 @@ priv fn acc_resume(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Er
     }
 }
 
-priv fn acc_retry(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn acc_retry(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "UPDATE blood_multi_slices SET state='running',error_code=NULL,attempt_id=?,updated_ms=4
@@ -251,7 +251,7 @@ priv struct AccSliceRow {
 }
 
 /// The slice view backed by the same SQLite rows the permission store checks.
-priv layer DbSlices(db_path: str): host_blood.missions.work_slices.Slices needs { std.sys.Fs, std.sys.Clock } {
+priv layer DbSlices(db_path: str): host_blood.missions.work_slices.Slices needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn materialize(_build: host_blood.missions.build.Authorization, _ts_ms: u64) -> host_blood.missions.work_slices.Slice fails { host_blood.missions.work_slices.Error } {
         fail .StoreUnavailable
     }
@@ -308,7 +308,7 @@ priv struct AcceptanceWireStatus {
     pub status: u16,
 }
 
-priv fn acc_answer_wire(db_path: str, permission_id: str, request: PermissionDecisionRequest) -> u16 needs { std.sys.Fs, std.sys.Clock } {
+priv fn acc_answer_wire(db_path: str, permission_id: str, request: PermissionDecisionRequest) -> u16 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let body = std.json.encode(request)
     let reply = host_blood.worker_permission_wire(
         db_path, "POST", MISSION, ATTEMPT_A, .Some(permission_id.clone()),

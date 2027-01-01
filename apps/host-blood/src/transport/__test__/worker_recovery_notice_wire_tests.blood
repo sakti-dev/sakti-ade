@@ -63,7 +63,7 @@ CREATE TABLE worker_action_receipts(permission_id TEXT PRIMARY KEY, attempt_id T
 CREATE TABLE worker_recovery_notices(seq INTEGER PRIMARY KEY AUTOINCREMENT, notice_id TEXT NOT NULL UNIQUE, attempt_id TEXT NOT NULL UNIQUE, worker_version INTEGER NOT NULL, phase_version INTEGER NOT NULL, error_code TEXT NOT NULL, state TEXT NOT NULL, advice_json TEXT);
 """
 
-priv fn wrnw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrnw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
@@ -73,13 +73,13 @@ priv fn wrnw_exec_params(
     path: str,
     statement: str,
     params: [sql.Val],
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn wrnw_text_cell(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails {
+priv fn wrnw_text_cell(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails {
     sql.Error,
 } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
@@ -100,6 +100,7 @@ priv fn wrnw_disable() needs { std.sys.Env.TestControl } {
 
 priv fn wrnw_dispatch(method: str, path: str) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     worker_recovery_notice_wire(method, path)
 }
@@ -108,7 +109,7 @@ priv fn wrnw_path(mission: str, slice_id: str, attempt_id: str) -> str {
     "/v1/missions/${mission}/work-slices/${slice_id}/attempts/${attempt_id}/recovery"
 }
 
-priv fn wrnw_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrnw_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(WRNW_SCHEMA)?
     let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
@@ -140,7 +141,7 @@ INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,proce
     }
 }
 
-priv fn wrnw_add_foreign_attempt(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrnw_add_foreign_attempt(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let worker_branch = "sakti/w/${WRNW_MISSION}/${WRNW_ATTEMPT2}"
     wrnw_exec(path, "
 INSERT INTO lifecycle_worker_attempts(attempt_id,build_id,slice_id,project_id,base_commit,branch,path,directory_id,state,version,permission_mode,error_code) VALUES('${WRNW_ATTEMPT2}','${WRNW_BUILD}','${WRNW_SLICE2}','${WRNW_PROJECT}','${WRNW_BASE}','${worker_branch}','/tmp/wrw-attempt-2','1:1','failed',2,'full_access','dirty_worktree');
@@ -148,7 +149,7 @@ INSERT INTO slice_attempts(build_id,slice_id,project_id,attempt_id,base_commit,b
 ")?
 }
 
-priv fn wrnw_notice(path: str, state: str, advice: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrnw_notice(path: str, state: str, advice: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let value = match advice {
         .Some(raw) => sql.text(raw),
         .None => sql.Val.Null,
@@ -167,7 +168,7 @@ priv fn wrnw_notice(path: str, state: str, advice: Option<str>) needs { std.sys.
 }
 
 test "worker recovery notice route matches only its exact GET path and refuses other methods and queries" {
-  provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+  provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
     let path = wrnw_path(WRNW_MISSION, WRNW_SLICE1, WRNW_ATTEMPT1)
     assert wrnw_dispatch("POST", path.clone()) == .Some(iroh_error(405, "method_not_allowed"))
     assert wrnw_dispatch("HEAD", path.clone()) == .Some(iroh_error(405, "method_not_allowed"))
@@ -184,7 +185,7 @@ test "worker recovery notice route matches only its exact GET path and refuses o
 }
 
 test "worker recovery notice route fences missing and foreign identifiers and returns no notice read-only" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("worker-recovery-wire")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -228,7 +229,7 @@ test "worker recovery notice route fences missing and foreign identifiers and re
 }
 
 test "worker recovery notice route serves persisted canonical advice and leaves state unchanged" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("worker-recovery-advice")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -254,7 +255,7 @@ test "worker recovery notice route serves persisted canonical advice and leaves 
 }
 
 test "worker recovery notice route decodes bounded advice and reports stale notices without writing" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("worker-recovery-bounds")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

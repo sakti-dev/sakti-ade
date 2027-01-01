@@ -49,6 +49,7 @@ priv struct FsSelectionTextRow {
 
 priv fn vc_next_follow_up(path: str) -> Option<VerifyFollowUpRun> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { VerifyChatError } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     try {
@@ -117,6 +118,7 @@ priv fn vc_follow_up_current(tx: sql.Tx, run: VerifyFollowUpRun, state: str) -> 
 
 priv fn vc_claim_follow_up(path: str, run: VerifyFollowUpRun) -> bool needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { VerifyChatError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Store }
     try {
@@ -134,6 +136,7 @@ priv fn vc_claim_follow_up(path: str, run: VerifyFollowUpRun) -> bool needs {
 
 priv fn vc_append_follow_up(path: str, run: VerifyFollowUpRun, delta: str) -> bool needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { VerifyChatError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Store }
     try {
@@ -153,6 +156,7 @@ priv fn vc_append_follow_up(path: str, run: VerifyFollowUpRun, delta: str) -> bo
 
 priv fn vc_retire_follow_up(path: str, run: str, from: str, state: str, code: str, sent: bool) -> i32 needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if !(std.sys.Fs.exists(path) ?? false) { return -1 }
     let dispatch = if sent { "dispatched" } else { "not_dispatched" }
@@ -266,7 +270,7 @@ priv fn vc_enqueue_follow_up(
     }
 }
 
-pub fn recover_verify_follow_ups(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { VerifyChatError } {
+pub fn recover_verify_follow_ups(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { VerifyChatError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Store }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

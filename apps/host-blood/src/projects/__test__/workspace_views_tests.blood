@@ -67,13 +67,13 @@ priv fn wv_commit_all(dir: str, message: str) needs { std.sys.Process } fails { 
     wv_git(dir, ["commit", "--quiet", "-m", message.clone()])?
 }
 
-priv fn wv_create_db(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wv_create_db(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(WV_SCHEMA)?
     }
 }
 
-priv fn wv_seed_db(path: str, project_id: str, name: str, root: str, common: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wv_seed_db(path: str, project_id: str, name: str, root: str, common: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)",

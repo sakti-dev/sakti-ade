@@ -119,7 +119,7 @@ pub fn observe(
     projects: Vec<str>,
     name: str,
     args_json: str,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { ObservationError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ObservationError } {
     let exists = match try std.sys.Fs.exists(path.clone()) {
         .Ok(value) => value,
         .Err(_) => fail .StoreUnavailable,

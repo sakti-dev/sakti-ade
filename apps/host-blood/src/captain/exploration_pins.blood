@@ -18,7 +18,7 @@ priv struct RegisteredProject {
 ///
 /// A missing row is [[Option.None]] so the caller can report ProjectUnavailable. Opening or
 /// querying an unprepared/unavailable database remains a storage error.
-priv fn pins_lookup(db_path: str, project_id: str) -> Option<RegisteredProject> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PinError } {
+priv fn pins_lookup(db_path: str, project_id: str) -> Option<RegisteredProject> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, PinError } {
     let exists = match (try std.sys.Fs.exists(db_path)) {
         .Ok(value) => value,
         .Err(_) => fail .StoreUnavailable,
@@ -34,6 +34,7 @@ priv fn pins_lookup(db_path: str, project_id: str) -> Option<RegisteredProject> 
 
 priv fn resolve_pin_checkout(db_path: str, project_id: str) -> RegisteredProject needs {
     host_blood.projects.CheckoutResolver, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { PinError } {
     let found = try { pins_lookup(db_path, project_id)? } catch { _ => fail .StoreUnavailable }
     let .Some(saved) = found else { fail .ProjectUnavailable }
@@ -55,6 +56,7 @@ pub layer ExplorationPins.Git(db_path: str): ExplorationPins needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Env,
+    std.sys.Random,
 } {
     fn pin(project: ProjectScope) -> EvidencePin fails { PinError } {
         let saved = resolve_pin_checkout(db_path, project.project_id)?
@@ -77,6 +79,7 @@ pub layer ExplorationPins.Git(db_path: str): ExplorationPins needs {
 /// The saved commit stays authoritative even when the checkout HEAD moved.
 pub fn reopen_exploration_pin(db_path: str, project: ProjectScope) -> EvidencePin needs {
     host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { PinError } {
     let commit = project.commit.clone() ?? fail .ProjectUnavailable
     let saved = resolve_pin_checkout(db_path, project.project_id)?

@@ -394,7 +394,7 @@ priv fn la_authority_path(
     db_path: str,
     mission_id: str,
     turn_id: str,
-) -> Result<LaAuthority, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<LaAuthority, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
         return .Err(.StoreUnavailable)
     }
@@ -412,7 +412,7 @@ priv fn la_active_takeover_slices(
     db_path: str,
     mission_id: str,
     build_id: str,
-) -> Result<Vec<str>, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<Vec<str>, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
         return .Err(.StoreUnavailable)
     }
@@ -452,7 +452,7 @@ priv fn la_active_takeover_slices(
 priv fn la_build_member_material(
     db_path: str,
     build_id: str,
-) -> Result<str, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<str, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
         return .Err(.StoreUnavailable)
     }
@@ -490,7 +490,7 @@ priv fn la_slice_target_project(
     db_path: str,
     build_id: str,
     slice_id: str,
-) -> Result<str, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<str, LeaderApprovalError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
         return .Err(.StoreUnavailable)
     }
@@ -526,6 +526,7 @@ pub fn leader_approval_grant(
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     if project_id.is_empty() || project_id.len() > 256u64 {
         return .Err(.InvalidRequest)
@@ -769,6 +770,7 @@ pub fn leader_approval_verify_grant(
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     let current = leader_approval_grant(db_path, scope, project_id)?
     if current.mission_id != granted.mission_id
@@ -819,6 +821,7 @@ pub fn leader_approval_generation(
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     let authority = match la_authority_path(
         db_path.clone(), scope.mission_id.clone(), scope.attempt_id.clone(),
@@ -892,6 +895,7 @@ pub fn leader_approval_persisted_mode(
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     let .Some(bound) = la_lease_binding(lease) else { return .Ok(.None) }
     let scope = host_blood.contracts.RunScope {
@@ -996,6 +1000,7 @@ pub layer LeaderApprovalAuthority(
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, sql.Db,
+    std.sys.Random,
 } {
     fn generation(
         scope: host_blood.contracts.RunScope,

@@ -282,7 +282,7 @@ pub fn publish_workflow(
     approval_key: str,
     project_id: str,
     workflow_json: str,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let _ = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -450,7 +450,7 @@ priv fn workflow_catalog_by_id(catalog: Vec<CatalogSkill>, skill_id: str) -> Opt
 /// Rust had no revision field, so the adopted binding freezes the current
 /// enabled head version of each stable skill ID. A missing or unversioned ID is
 /// an explicit failure instead of silently approving a replacement.
-priv fn workflow_materialize_legacy(path: str, project: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+priv fn workflow_materialize_legacy(path: str, project: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     if !(std.sys.Fs.exists(path) ?? false) {
         fail .Unavailable
     }
@@ -555,7 +555,7 @@ pub fn approved_pins(
     path: str,
     project_id: str,
     role: host_blood.contracts.ToolkitRole,
-) -> Vec<ProjectSkillPin> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+) -> Vec<ProjectSkillPin> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
         let .Some(project) = workflow_uuid(project_id) else { fail .InvalidRequest }
         let role_index = workflow_role_index(role)
         if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
@@ -601,7 +601,7 @@ pub fn required_instructions(
     path: str,
     role: host_blood.contracts.ToolkitRole,
     projects: Vec<str>,
-) -> Vec<RequiredSkillInstruction> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+) -> Vec<RequiredSkillInstruction> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
         let records: Vec<RequiredSkillInstruction> = []
         for project_raw in projects.view_of() {
             let .Some(project) = workflow_uuid(project_raw.clone()) else { fail .InvalidRequest }
@@ -645,7 +645,7 @@ pub fn required_instructions(
 /// Add approved instructions without truncating a required document.
 pub fn required_prompt(
     path: str, role: host_blood.contracts.ToolkitRole, projects: Vec<str>,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     let records = required_instructions(path, role, projects)?
     if records.is_empty() { return "" }
     let context = "\n\nApproved Project workflow instructions (JSON records):\n"
@@ -666,7 +666,7 @@ priv struct WorkflowPinRow {
     pub name: str,
 }
 
-priv fn workflow_items_ready(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+priv fn workflow_items_ready(path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let ready = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -689,7 +689,7 @@ priv fn workflow_bound_projects(projects: Vec<str>) -> Vec<str> fails { SkillErr
     out
 }
 
-priv fn workflow_pin_rows(path: str) -> Vec<WorkflowPinRow> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+priv fn workflow_pin_rows(path: str) -> Vec<WorkflowPinRow> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let rows = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -746,6 +746,7 @@ pub fn read_workflow_skill_file(
     relative_path: Option<str>,
 ) -> Option<PinnedSkillDocument> needs {
     Registry, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { SkillError } {
     let bound = workflow_bound_projects(projects)?
     let file_path = match relative_path {

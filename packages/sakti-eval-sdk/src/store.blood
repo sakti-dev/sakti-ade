@@ -128,7 +128,7 @@ priv struct GradeRow {
     pub evidence_seqs_json: str,
 }
 
-pub fn init_eval_db(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { EvalError } {
+pub fn init_eval_db(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { EvalError } {
     try {
         provide { sql.sqlite.Open(path, eval_db_open_options()) } {
             sql.exec_script(EVAL_SCHEMA_DDL)?

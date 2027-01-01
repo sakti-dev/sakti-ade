@@ -177,7 +177,7 @@ test "normalize enforces eight distinct Projects after deduplication" {
 }
 
 test "resolve reads the Host projects table in canonical order regardless of rowid" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("host-projects-selection")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("projects.db")?
@@ -195,7 +195,7 @@ test "resolve reads the Host projects table in canonical order regardless of row
 }
 
 test "resolve answers an empty scope when the Host has no Project database" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("host-projects-unscoped")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("missing.db")?
@@ -207,7 +207,7 @@ test "resolve answers an empty scope when the Host has no Project database" {
 
 /// Create an empty Host-schema database at `path`, exactly as `apps/host/reylo/schema.sql`
 /// declares the table. Fixtures prepare the schema; [[SqliteStore]] never migrates.
-priv fn selection_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn selection_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(SELECTION_PROJECTS_SCHEMA)?
     }
@@ -215,7 +215,7 @@ priv fn selection_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } 
 
 /// Seed one `projects` row the way the Host's own migrations do, including the private common
 /// directory a Plan scope must never carry.
-priv fn selection_seed_fixture(path: str, project_id: str, name: str, root_path: str, common_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn selection_seed_fixture(path: str, project_id: str, name: str, root_path: str, common_dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [sql.text(project_id), sql.text(name), sql.text(root_path), sql.text(common_dir)])?
     }

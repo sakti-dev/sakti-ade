@@ -1847,6 +1847,8 @@ pub fn main() -> u8 {
         std.sys.Host,
         std.os.Libc,
         http.DnsLookup,
+        tls.awslc.Sys,
+        tls.awslc.Live,
         host_blood.toolkits.scripts.ScriptBridge,
         workspace_layer.XattrBridge,
     } {

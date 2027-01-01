@@ -73,6 +73,7 @@ pub layer Delivery.Sqlite(path: str): Delivery needs {
     host_blood.toolkits.codemode.ToolkitAuthority,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn prepare(binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillItem> fails { SkillError } {
         delivery_prepare(path, binding)?
@@ -393,6 +394,7 @@ priv fn delivery_list(
     scope: host_blood.contracts.RunScope,
 ) -> Vec<SkillItem> needs {
     Registry, host_blood.toolkits.codemode.ToolkitAuthority, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { SkillError } {
     let live = delivery_live_binding(scope.clone())?
     let key = delivery_generation_key(live.generation)
@@ -580,6 +582,7 @@ priv fn delivery_prepare(path: str, binding: host_blood.toolkits.codemode.Toolki
     host_blood.toolkits.codemode.ToolkitAuthority,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { SkillError } {
     let live = delivery_require_binding(binding)?
     let selected = delivery_select(live)?
@@ -609,6 +612,7 @@ priv fn delivery_read(path: str, scope: host_blood.contracts.RunScope, skill_id:
     host_blood.toolkits.codemode.ToolkitAuthority,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { SkillError } {
     let live = delivery_live_binding(scope)?
     let key = delivery_generation_key(live.generation)
@@ -673,7 +677,7 @@ priv fn delivery_read_file(
     scope: host_blood.contracts.RunScope,
     skill_id: str,
     file_path: str,
-) -> PinnedSkillDocument needs { Registry, host_blood.toolkits.codemode.ToolkitAuthority, std.sys.Fs, std.sys.Clock } fails { SkillError } {
+) -> PinnedSkillDocument needs { Registry, host_blood.toolkits.codemode.ToolkitAuthority, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     if !valid_relative_path(file_path.clone()) { fail .InvalidRequest }
     let live = delivery_live_binding(scope.clone())?
     let key = delivery_generation_key(live.generation)
@@ -771,7 +775,7 @@ priv fn delivery_record_receipt(
     live: host_blood.toolkits.codemode.ToolkitBinding,
     skill_id: str,
     revision: u64,
-) needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     delivery_require_exists(path)?
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -787,7 +791,7 @@ priv fn delivery_record_receipt(
     }
 }
 
-priv fn delivery_receipts(path: str, binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillReceipt> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+priv fn delivery_receipts(path: str, binding: host_blood.toolkits.codemode.ToolkitBinding) -> Vec<SkillReceipt> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     delivery_require_exists(path)?
     let key = delivery_generation_key(binding.generation)
     let rows = try {

@@ -28,26 +28,26 @@ priv const R_LEGACY: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 priv const R_PROJECT_1: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 priv const R_PROJECT_2: str = "ffffffff-ffff-4fff-8fff-ffffffffffff"
 
-priv fn r_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn r_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(R_FIXTURE_SCHEMA)?
     }
 }
 
-priv fn r_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn r_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
 }
 
-priv fn r_count(path: str, table: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn r_count(path: str, table: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
         value ?? -1i64
     }
 }
 
-priv fn r_legacy_enabled(path: str, id: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn r_legacy_enabled(path: str, id: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { return -1i64 }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(
@@ -92,7 +92,7 @@ priv fn r_set_enabled(request_id: str, skill_id: str, expected_revision: u64, en
 }
 
 test "registry publishes, replays exact receipts, rejects stale revisions and keeps older versions" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-registry")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -349,7 +349,7 @@ test "registry publishes, replays exact receipts, rejects stale revisions and ke
 }
 
 test "registry validates bounds, UUIDs, roles and scope shape" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-registry-validation")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -612,7 +612,7 @@ test "registry validates bounds, UUIDs, roles and scope shape" {
 }
 
 test "registry lists legacy managed skills as read-only metadata and never edits them" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-registry-legacy")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -682,7 +682,7 @@ test "registry lists legacy managed skills as read-only metadata and never edits
 }
 
 test "registry reports an unavailable store when schema or database is missing" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-registry-missing")?
         defer std.test.TempDir.close_quiet(move dir)
         let missing = dir.join("missing.sqlite3")?

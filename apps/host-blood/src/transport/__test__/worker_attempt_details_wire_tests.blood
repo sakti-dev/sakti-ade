@@ -101,7 +101,7 @@ CREATE TABLE blood_multi_permission_modes (
 );
 """
 
-priv fn wad_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wad_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
@@ -121,6 +121,7 @@ priv fn wad_dispatch(
     path: str,
 ) -> str needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } {
     let .Some(reply) = worker_attempt_details_route(IrohRoute {
         method: method.clone(),
@@ -138,7 +139,7 @@ priv fn wad_multi_enable(path: str) needs {
 }
 
 test "multi layout serves two persisted attempts, detail, blockers and strict queries" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("worker-attempts-multi")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -288,7 +289,7 @@ priv struct WadEnvelope<T: std.Json> {
 }
 
 test "Rust graph layout keeps selection evidence, normalized errors and blockers" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("worker-attempts-rust")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -358,7 +359,7 @@ test "Rust graph layout keeps selection evidence, normalized errors and blockers
 }
 
 test "multi active permission and interrupted blockers use durable attempt identity" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let active = "99999999-9999-4999-8999-999999999999"
         let stopped = "12121212-1212-4212-8212-121212121212"
         let dir = std.test.TempDir.with_prefix("worker-attempts-active")?

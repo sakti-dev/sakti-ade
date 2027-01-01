@@ -114,6 +114,7 @@ pub layer RoleWebFetchDispatcher(
     host_blood.toolkits.codemode.Cancellation,
     std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs,
     std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
@@ -147,6 +148,7 @@ pub layer RoleWebFetchRuntime(program: str, path: str, kind: host_blood.toolkits
     host_blood.toolkits.codemode.Cancellation,
     std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.Env, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     fn execute(
         script: host_blood.toolkits.codemode.Script,
@@ -180,6 +182,7 @@ pub layer LeaderWriteRuntime(program: str, path: str): host_blood.toolkits.codem
     host_blood.toolkits.scripts.ScriptBridge,
     std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.Env, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     fn execute(
         script: host_blood.toolkits.codemode.Script,

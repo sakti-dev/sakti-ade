@@ -15,7 +15,7 @@ priv const LEADER_CHILD_PARENT_SQL: str =
 
 priv fn leader_child_parent_material(
     path: str, turn: str, selection_json: str, allow_completed: bool,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.toolkits.subagents.DispatchError } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.toolkits.subagents.DispatchError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .JournalUnavailable }
     let material = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -48,6 +48,7 @@ pub layer LeaderSubagentTools(
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
@@ -118,6 +119,7 @@ priv layer LeaderChildCancellation(
 ): host_blood.toolkits.codemode.Cancellation needs {
     host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     fn requested(_scope: host_blood.contracts.RunScope) -> bool {
         !leader_parent_matches(path.clone(), parent.turn_id.clone(), parent.clone(), stamp.clone(), false)
@@ -210,7 +212,7 @@ priv fn leader_data_dir(path: str) -> Option<str> needs { std.sys.Env, std.sys.F
 
 priv fn leader_parent_row(
     path: str, turn_id: str,
-) -> Option<LeaderParentRow> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.toolkits.subagents.DispatchError } {
+) -> Option<LeaderParentRow> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.toolkits.subagents.DispatchError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .JournalUnavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -245,6 +247,7 @@ priv fn leader_projects_build(
     path: str, mission_id: str, build_id: str,
 ) -> LeaderProjects needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.toolkits.subagents.DispatchError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .JournalUnavailable }
     try {
@@ -367,6 +370,7 @@ priv fn leader_projects_specify(
 ) -> LeaderProjects needs {
     host_blood.projects.CheckoutResolver,
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.toolkits.subagents.DispatchError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .JournalUnavailable }
     try {
@@ -525,6 +529,7 @@ priv fn leader_grant_from_row(
 ) -> LeaderBackgroundGrant needs {
     host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.toolkits.subagents.DispatchError } {
     if row.cancel_requested != 0i64 {
         fail .ParentStopped
@@ -626,6 +631,7 @@ pub fn leader_parent_grant(
 ) -> LeaderBackgroundGrant needs {
     host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.toolkits.subagents.DispatchError } {
     if mission_id.trim().is_empty() || turn_id.trim().is_empty() {
         fail .ParentRevalidationFailed
@@ -646,6 +652,7 @@ pub fn leader_background_grant(
 ) -> LeaderBackgroundGrant needs {
     host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.toolkits.subagents.DispatchError } {
     if !(candidate.parent.scope is .Specify) {
         fail .ParentScopeMismatch
@@ -670,6 +677,7 @@ pub layer LeaderParentAuthority(
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn parent_current(
         parent: host_blood.toolkits.subagents.Parent, stamp: str,
@@ -730,6 +738,7 @@ pub layer LeaderBackgroundCancellation(
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn requested(scope: host_blood.contracts.RunScope) -> bool {
         scope.mission_id != child || scope.attempt_id != attempt
@@ -785,6 +794,7 @@ priv fn leader_parent_matches(
 ) -> bool needs {
     host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     let found = leader_parent_row(path.clone(), turn_id.clone()) catch { _ => return false }
     let .Some(row) = found else { return false }
@@ -802,6 +812,7 @@ priv fn leader_candidate_by_attempt(
     attempt: str,
 ) -> Option<host_blood.toolkits.subagents.BackgroundCandidate> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.toolkits.subagents.JournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
@@ -876,6 +887,7 @@ priv fn leader_background_live(
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
+    std.sys.Random,
 } {
     if !(parent.scope is .Specify) || parent_stamp.trim().is_empty() {
         return false
@@ -904,7 +916,7 @@ priv fn leader_background_live(
 priv fn leader_interrupt_candidate(
     path: str,
     candidate: host_blood.toolkits.subagents.BackgroundCandidate,
-) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+) -> i32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let claimed = host_blood.toolkits.subagents.claim_child(
         path, candidate.parent, candidate.child_id, candidate.attempt_id,
     ) ?? return -1
@@ -919,7 +931,7 @@ priv fn leader_interrupt_candidate(
 /// shutdown, matching `interrupt_plan_background` for the Leader scope.
 pub fn interrupt_leader_background(
     path: str, ended_ms: u64,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails {
     host_blood.toolkits.subagents.JournalError,
 } {
     if ended_ms > 9_223_372_036_854_775_807u64 { fail .InvalidRequest }
@@ -941,6 +953,7 @@ pub fn interrupt_leader_background(
 pub fn leader_background_tick(path: str) -> i32 needs {
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     let program = std.sys.Env.var("SAKTI_BLOOD_VIBE_BIN") ?? return 0
     let cwd = std.sys.Env.var("SAKTI_BLOOD_VIBE_CWD") ?? return 0

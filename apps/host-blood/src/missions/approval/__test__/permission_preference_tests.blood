@@ -53,33 +53,33 @@ CREATE TABLE blood_codemode_approval_session_grants (
 );
 """
 
-priv fn pp_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pp_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
 }
 
-priv fn pp_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pp_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn pp_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pp_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
     }
 }
 
-priv fn pp_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pp_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<str> = sql.scalar_opt<str>(statement, [])?
         value ?? ""
     }
 }
 
-priv fn pp_seed_mission(path: str, mission_id: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pp_seed_mission(path: str, mission_id: str, mode: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO mission_approvals(
@@ -101,7 +101,7 @@ priv fn pp_seed_mission(path: str, mission_id: str, mode: str) needs { std.sys.F
     }
 }
 
-priv fn pp_seed_build(path: str, mission_id: str, build_id: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pp_seed_build(path: str, mission_id: str, build_id: str, mode: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
@@ -125,7 +125,7 @@ priv fn pp_seed_build(path: str, mission_id: str, build_id: str, mode: str) need
     }
 }
 
-priv fn pp_seed_grant(path: str, sequence: i64, mission_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pp_seed_grant(path: str, sequence: i64, mission_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO blood_codemode_approval_session_grants(
@@ -143,7 +143,7 @@ priv fn pp_seed_grant(path: str, sequence: i64, mission_id: str) needs { std.sys
 }
 
 test "mission permission: before Build preserves initial mode, scopes Mission, and retires grants" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("mission-permission-pref")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -194,7 +194,7 @@ test "mission permission: before Build preserves initial mode, scopes Mission, a
 }
 
 test "mission permission: during Build updates worker_modes in one write and keeps fixtures without grants working" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("mission-permission-build")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

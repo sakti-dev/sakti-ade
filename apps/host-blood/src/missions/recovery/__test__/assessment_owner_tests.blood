@@ -45,13 +45,13 @@ CREATE TABLE assessment_attempts(id TEXT PRIMARY KEY, session TEXT NOT NULL, pre
 CREATE TABLE agents_disabled(agent_id TEXT PRIMARY KEY);
 """
 
-priv fn woa_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn woa_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }
 }
 
-priv fn woa_seed(path: str, notice_state: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn woa_seed(path: str, notice_state: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(WOA_SCHEMA)?
         let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
@@ -129,6 +129,7 @@ priv fn woa_rows(query: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fai
 
 priv fn woa_assignment(path: str) -> Option<WorkerAssessmentAssignment> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<WorkerAssessmentAssignment> {

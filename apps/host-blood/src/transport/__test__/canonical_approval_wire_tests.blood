@@ -108,13 +108,13 @@ priv struct CanwEnvelope {
     pub body: host_blood.missions.approval.CanonicalApprovalRequest,
 }
 
-priv fn canw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn canw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn canw_exec_params(path: str, statement: str, args: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn canw_exec_params(path: str, statement: str, args: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, args)?
     }
@@ -135,7 +135,7 @@ priv fn canw_git(where: str, args: [str]) needs { std.sys.Process } fails { std.
     let _ = std.sys.Process.run(cmd)?
 }
 
-priv fn canw_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails {
+priv fn canw_fixture(path: str, repo: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails {
     sql.Error,
     std.sys.IoError,
     std.sys.Nonzero,

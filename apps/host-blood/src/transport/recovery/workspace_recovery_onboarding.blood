@@ -4,6 +4,7 @@ namespace host_blood
 /// to exclude active projects and verify the saved draft and provider proof.
 pub fn onboarding_workspace_recovery_candidates(path: str) -> Vec<WorkspaceRecoveryCandidate> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     workspace_recovery_candidate_rows(path, """
 SELECT m.mission_id, json_extract(o.document,'$.attempt'),
@@ -65,6 +66,7 @@ pub service OnboardingRecoveryAuthority {
 
 pub layer OnboardingRecoveryAuthority.Local: OnboardingRecoveryAuthority needs {
     std.sys.Fs, std.sys.Clock, host_blood.agents.Adapter, host_blood.agents.providers.pi.PiIdentityResolver,
+    std.sys.Random,
 } {
     fn project_active(path: str, project_id: str) -> bool {
         // The Blood turn document records an in-flight turn as running on its
@@ -502,6 +504,7 @@ priv fn ob_observe(
 /// excluding active projects and keeping Rust's blocker precedence.
 pub fn list_onboarding_workspace_recovery(path: str) -> Vec<str> needs {
     std.sys.Fs, std.sys.Clock, OnboardingRecoveryAuthority,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     let candidates = onboarding_workspace_recovery_candidates(path.clone())?
     if !(std.sys.Fs.exists(path.clone()) ?? false) { return [] }
@@ -552,6 +555,7 @@ pub fn resume_onboarding_workspace_recovery(
     path: str, request_id: str, target: WorkspaceRecoveryTarget,
 ) -> WorkspaceRecoveryResult needs {
     std.sys.Fs, std.sys.Clock, OnboardingRecoveryAuthority,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     if target.scope != "onboarding" { fail .Invalid }
     if !ob_valid_id(request_id.clone())

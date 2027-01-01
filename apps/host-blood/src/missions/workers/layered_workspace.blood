@@ -207,6 +207,7 @@ pub layer LayeredWorkerAccess(
     host_blood.missions.work_slices.Slices,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn mount(scope: host_blood.contracts.RunScope, project_id: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         if project_id != claim.build.deliverable.project_id { fail .UnknownProject }
@@ -249,6 +250,7 @@ pub layer LayeredCheckpoint(
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn seal(run: CoordinationRun, _ts_ms: u64) -> str fails { CheckpointError } {
         if run.mission_id != claim.build.mission_id
@@ -356,6 +358,7 @@ pub layer LayeredScriptWorkspace(
     host_blood.toolkits.workspace.RegisteredWorkspace,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn member(
         scope: host_blood.contracts.RunScope,
@@ -397,7 +400,7 @@ pub layer LayeredScriptWorkspace(
     }
 }
 
-priv fn read_session_head(store_root: str, session_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn read_session_head(store_root: str, session_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let runtime = host_blood.projects.layer_runtime_for_root(store_root)
     let head: Option<Option<str>> = try {
         provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
@@ -475,6 +478,7 @@ priv layer LayeredFiles(
     cfg: workspace_layer.RunnerConfig,
 ): host_blood.toolkits.workspace.Files needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, workspace_layer.XattrBridge,
+    std.sys.Random,
 } {
     fn read_text(_scope: host_blood.contracts.RunScope, requested: str, path: str) -> str fails { host_blood.toolkits.workspace.Error } {
         if requested != project_id { fail .UnknownProject }
@@ -650,6 +654,7 @@ pub layer LayeredWorkerTools(
     std.sys.Process,
     std.sys.Clock,
     workspace_layer.XattrBridge,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
@@ -671,6 +676,7 @@ pub fn layered_worker_tool(
     std.sys.Process,
     std.sys.Clock,
     workspace_layer.XattrBridge,
+    std.sys.Random,
 } {
     provide { host_blood.toolkits.workspace.ProjectNames.Omitted } {
         layered_worker_tool_inner(store_root, claim, scope, call)
@@ -690,6 +696,7 @@ priv fn layered_worker_tool_inner(
     std.sys.Process,
     std.sys.Clock,
     workspace_layer.XattrBridge,
+    std.sys.Random,
 } {
     if scope.mission_id != claim.build.mission_id || scope.attempt_id != claim.attempt_id {
         return refused("stale_attempt")

@@ -72,26 +72,26 @@ priv const CANCEL_SECOND_ID: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 priv const CANCEL_REQUEST_ID: str = "11111111-1111-4111-8111-111111111111"
 priv const CANCEL_OTHER_REQUEST_ID: str = "22222222-2222-4222-8222-222222222222"
 
-priv fn cancel_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cancel_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(CANCEL_FIXTURE_SCHEMA)?
     }
 }
 
-priv fn cancel_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cancel_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
 }
 
-priv fn cancel_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cancel_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
     }
 }
 
-priv fn cancel_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cancel_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<str> = sql.scalar_opt<str>(statement, [])?
         value
@@ -143,7 +143,7 @@ priv fn cancel_event_text(entry: host_blood.conversations.JournalEntry) -> str {
 }
 
 test "cancel ends a running turn after partial text, replays, and fences late results" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("plan-cancel-live")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -198,7 +198,7 @@ test "cancel ends a running turn after partial text, replays, and fences late re
 }
 
 test "cancel reports an unknown turn, a stale turn, and a reused receipt conflict" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("plan-cancel-errors")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -242,7 +242,7 @@ test "cancel reports an unknown turn, a stale turn, and a reused receipt conflic
 }
 
 test "cancel validates both UUIDs and reports a missing database" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("plan-cancel-invalid")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

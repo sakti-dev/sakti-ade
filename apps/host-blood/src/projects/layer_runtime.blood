@@ -51,7 +51,7 @@ pub fn layer_runtime_for_root(store_root: str) -> LayerRuntime {
 /// Host database (`sakti.db`).
 pub fn startup_layer_runtime(
     data_root: str,
-) -> LayerStartupReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { workspace_layer.Error, sql.Error } {
+) -> LayerStartupReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { workspace_layer.Error, sql.Error } {
     let store_root = resolve_workspaces_root(data_root)
     std.sys.Fs.make_dir_all(store_root.clone()) catch {
         _ => fail workspace_layer.Error.Io { detail: "make workspaces root failed" },
@@ -78,7 +78,7 @@ pub fn startup_layer_runtime(
 /// Return all persisted sessions from the sidecar `layers.db` (read-only helper).
 pub fn list_layer_sessions(
     runtime: LayerRuntime,
-) -> Vec<workspace_layer.Session> needs { std.sys.Fs, std.sys.Clock } fails { workspace_layer.Error, sql.Error } {
+) -> Vec<workspace_layer.Session> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { workspace_layer.Error, sql.Error } {
     provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
         workspace_layer.enable_foreign_keys()?
         workspace_layer.all_sessions()?
@@ -91,7 +91,7 @@ pub fn run_idle_layer_gc(
     runtime: LayerRuntime,
     now_ts: i64,
     ttl_seconds: i64,
-) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { workspace_layer.Error, sql.Error } {
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { workspace_layer.Error, sql.Error } {
     let lock = std.sys.Fs.lock_path(runtime.lock_path.clone(), .Exclusive) catch {
         _ => fail workspace_layer.Error.Io { detail: "lock workspaces root for gc failed" },
     }

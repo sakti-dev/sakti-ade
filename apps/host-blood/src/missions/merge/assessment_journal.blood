@@ -447,7 +447,7 @@ priv fn maj_graph_authorize(
 /// caller can reconcile it. The full persisted authority is decoded here.
 pub fn merge_assessment_claim(
     path: str,
-) -> Option<MergeAssessmentJob> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) -> Option<MergeAssessmentJob> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     maj_claim(path, 0i64)?
 }
 
@@ -455,13 +455,13 @@ pub fn merge_assessment_claim(
 /// Merge operations. Startup reconciliation owns the latter.
 pub fn claim_fresh_merge_repair(
     path: str,
-) -> Option<MergeAssessmentJob> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) -> Option<MergeAssessmentJob> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     maj_claim(path, 1i64)?
 }
 
 priv fn maj_claim(
     path: str, lane: i64,
-) -> Option<MergeAssessmentJob> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) -> Option<MergeAssessmentJob> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -554,7 +554,7 @@ pub enum MergeRepairOutcome {
 /// compared with the same grant inside the settlement writer.
 pub fn read_claimed_merge_repair(
     path: str, operation: str,
-) -> Option<host_blood.missions.MergeAssessmentInput> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) -> Option<host_blood.missions.MergeAssessmentInput> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -572,7 +572,7 @@ pub fn read_claimed_merge_repair(
 /// Merge approval, so this transaction never publishes a Git ref.
 pub fn finish_merge_repair(
     path: str, job: MergeAssessmentJob, expected: host_blood.missions.MergeAssessmentInput, outcome: MergeRepairOutcome,
-) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     let .Some(project) = job.repair_project else { fail .InvalidRequest }
     if job.recovering || job.claimed_version == 9223372036854775807i64 { fail .Stale }
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
@@ -687,7 +687,7 @@ pub fn finish_merge_repair(
 /// Startup recovery for Merge operations, matching Rust `store::park`: every
 /// queued or running operation keeps its rows and budget but gains no owner
 /// until it is claimed again as recovering. Returns the number changed.
-pub fn merge_assessment_startup_park(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+pub fn merge_assessment_startup_park(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -706,7 +706,7 @@ pub fn merge_assessment_startup_park(path: str) -> i64 needs { std.sys.Fs, std.s
 /// provider launch or Git publication.
 pub fn reconcile_interrupted_merge_repairs(
     path: str,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -831,7 +831,7 @@ pub fn reconcile_interrupted_merge_repairs(
 /// without another version increment.
 pub fn merge_assessment_park(
     path: str, operation_id: str,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !maj_uuid(operation_id.clone()) { fail .InvalidRequest }
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {

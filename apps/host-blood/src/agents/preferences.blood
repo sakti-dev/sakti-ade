@@ -28,6 +28,7 @@ pub layer Preferences.Sqlite(path: str): Preferences needs {
     Catalog,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn read() -> AgentPreferences fails { ConfigError } {
         preferences_read(path) catch {
@@ -533,7 +534,7 @@ priv fn preferences_write_pins_tx(tx: sql.Tx, pinned_agent_ids: Vec<str>) -> () 
 
 // --- Preferences operations --------------------------------------------------
 
-priv fn preferences_read(path: str) -> AgentPreferences needs { std.sys.Fs, std.sys.Clock } fails { ConfigError } {
+priv fn preferences_read(path: str) -> AgentPreferences needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConfigError } {
     profiles_require_existing(path)?
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -549,7 +550,7 @@ priv fn preferences_read(path: str) -> AgentPreferences needs { std.sys.Fs, std.
     result
 }
 
-priv fn preferences_update(path: str, input: PreferenceUpdate) -> AgentPreferences needs { Catalog, std.sys.Fs, std.sys.Clock } fails { ConfigError } {
+priv fn preferences_update(path: str, input: PreferenceUpdate) -> AgentPreferences needs { Catalog, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConfigError } {
     let request = preferences_canonical_update(input)?
     let body = std.json.encode(request.clone())
     profiles_require_existing(path)?
@@ -603,7 +604,7 @@ priv fn preferences_update(path: str, input: PreferenceUpdate) -> AgentPreferenc
     result
 }
 
-priv fn preferences_record(path: str, input: RecordAgentSelection) -> AgentPreferences needs { Catalog, std.sys.Fs, std.sys.Clock } fails { ConfigError } {
+priv fn preferences_record(path: str, input: RecordAgentSelection) -> AgentPreferences needs { Catalog, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConfigError } {
     let request = preferences_canonical_record(input)?
     let body = std.json.encode(request.clone())
     profiles_require_existing(path)?

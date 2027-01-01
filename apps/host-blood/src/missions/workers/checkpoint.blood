@@ -278,6 +278,7 @@ priv fn ck_table_exists(name: str) -> bool needs { sql.Db } {
 /// row (when present) must carry this generation with no pending intent.
 priv fn ck_live_authority(db_path: str, run: CoordinationRun) -> Result<ck_Authority, CheckpointError> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if !ck_valid_run(run.clone()) { return .Err(.StaleAttempt) }
     if !(std.sys.Fs.exists(db_path) ?? false) { return .Err(.Failed) }
@@ -353,7 +354,7 @@ priv struct ck_CheckoutView {
 
 priv fn ck_takeover_authority(
     path: str, run: CoordinationRun, leader_turn: str,
-) -> Result<ck_Authority, CheckpointError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<ck_Authority, CheckpointError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !ck_valid_run(run) || run.generation > 9223372036854775807u64 { return .Err(.StaleAttempt) }
     let grant = match host_blood.missions.specify.current_leader_grant(path, run.mission_id, leader_turn) {
         .Ok(value) => value,
@@ -885,6 +886,7 @@ priv fn ck_validate_subject(
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let authority = match leader_turn {
         .Some(turn) => ck_takeover_authority(db_path, run, turn)?,
@@ -923,6 +925,7 @@ pub fn seal_checkpoint(db_path: str, run: CoordinationRun, ts_ms: u64) -> str ne
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { CheckpointError } {
     ck_seal(db_path, run, ts_ms, .None)?
 }
@@ -933,6 +936,7 @@ priv fn ck_seal(db_path: str, run: CoordinationRun, ts_ms: u64, leader_turn: Opt
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { CheckpointError } {
     let _ = ts_ms
     let .Some(git) = ck_git_tool() else { fail .Failed }
@@ -1037,6 +1041,7 @@ pub layer Checkpoint.Takeover(db_path: str, leader_turn: str): host_blood.missio
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     fn seal(run: CoordinationRun, ts_ms: u64) -> str fails { CheckpointError } {
         ck_seal(db_path, run, ts_ms, .Some(leader_turn.clone()))?
@@ -1050,6 +1055,7 @@ pub layer Checkpoint.Host(db_path: str): host_blood.missions.workers.Checkpoint 
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     fn seal(run: CoordinationRun, ts_ms: u64) -> str fails { CheckpointError } {
         seal_checkpoint(db_path.clone(), run, ts_ms)?

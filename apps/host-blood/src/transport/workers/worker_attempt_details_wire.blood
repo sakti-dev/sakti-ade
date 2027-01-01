@@ -68,6 +68,7 @@ priv fn wad_page(query: Option<str>) -> Option<(Option<str>, u64)> {
 // The parent attaches this dispatcher to Iroh after the domain implementation binds.
 priv fn worker_attempt_details_route_for_action(action: str, ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } {
     let mission = ctx.param("mission_id") ?? return .None
     let blockers = action == "blockers"
@@ -126,6 +127,7 @@ priv fn worker_attempt_details_route_for_action(action: str, ctx: RequestCtx) ->
 
 priv fn worker_attempt_details_route(route: IrohRoute) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } {
     let base = match try route.path.find("?") {
         .Ok(idx) => route.path[0..idx].clone(),

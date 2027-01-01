@@ -54,7 +54,7 @@ priv fn clc_repo(dir: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys
     clc_git(dir.clone(), ["commit", "--quiet", "-m", "base"])?
 }
 
-priv fn clc_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn clc_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script("CREATE TABLE mission_approvals(sequence INTEGER PRIMARY KEY,mission_id TEXT UNIQUE NOT NULL,conversation_id TEXT NOT NULL DEFAULT 'conversation');")?
         sql.exec_script("CREATE TABLE build_authorizations(build_id TEXT PRIMARY KEY NOT NULL,mission_id TEXT NOT NULL,revision INTEGER NOT NULL,specification TEXT NOT NULL,state TEXT NOT NULL,error TEXT);")?
@@ -374,7 +374,7 @@ test "completed Leader CodeDB dispatches the saved Project snapshot and refuses 
     }
 }
 
-priv fn clc_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn clc_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }

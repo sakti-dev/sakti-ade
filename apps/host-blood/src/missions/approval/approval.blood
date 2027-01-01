@@ -276,7 +276,7 @@ priv fn approval_propose(path: str, request: ProposeRequest) -> AcceptedProposal
     }
 }
 
-priv fn approval_read_proposal(path: str, proposal_id: str) -> Proposal needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn approval_read_proposal(path: str, proposal_id: str) -> Proposal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     let .Some(proposal) = approval_proposal_at(path, proposal_id)? else {
         fail Error.UnknownProposal
     }
@@ -494,7 +494,7 @@ priv struct ApprovalProjectIdRow {
     pub project_id: str,
 }
 
-priv fn approval_receipt_at(path: str, request_id: str) -> Option<Receipt> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn approval_receipt_at(path: str, request_id: str) -> Option<Receipt> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.query_opt<Receipt>(
@@ -512,7 +512,7 @@ priv fn approval_receipt_tx(tx: sql.Tx, request_id: str) -> Option<Receipt> need
     )?
 }
 
-priv fn approval_proposal_at(path: str, proposal_id: str) -> Option<Proposal> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn approval_proposal_at(path: str, proposal_id: str) -> Option<Proposal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<Proposal> {
@@ -543,7 +543,7 @@ priv fn approval_proposal_tx(tx: sql.Tx, proposal_id: str) -> Option<Proposal> n
     })
 }
 
-priv fn approval_mission_at(path: str, mission_id: str) -> Mission needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn approval_mission_at(path: str, mission_id: str) -> Mission needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Mission {
@@ -849,7 +849,7 @@ priv fn pf_revise(path: str, proposal_id: str, request: ReviseMissionProposal) -
     }
 }
 
-priv fn pf_read_full(path: str, proposal_id: str) -> Option<MissionProposal> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, ProposalWriteError } {
+priv fn pf_read_full(path: str, proposal_id: str) -> Option<MissionProposal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, ProposalWriteError } {
     if !canonical_uuid(proposal_id.clone()) {
         fail ProposalWriteError.InvalidRequest
     }
@@ -1068,6 +1068,7 @@ priv fn pf_selection_shape(selection: host_blood.contracts.Selection) fails { Pr
 pub fn validate_captain_proposal(path: str, input: ProposalInput) needs {
     host_blood.projects.CheckoutResolver,
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } fails { sql.Error, ProposalWriteError } {
     pf_input(input)?
     let project_ids: Vec<str> = []
@@ -1256,7 +1257,7 @@ priv struct PfReplayKey {
 priv fn pf_replay_at(
     path: str,
     key: PfReplayKey,
-) -> Option<MissionProposal> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, ProposalWriteError } {
+) -> Option<MissionProposal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, ProposalWriteError } {
     pf_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<MissionProposal> {
@@ -1283,7 +1284,7 @@ priv fn pf_by_origin_tx(tx: sql.Tx, origin_id: str) -> Option<MissionProposal> n
     .Some(entry.0)
 }
 
-priv fn pf_load_at(path: str, proposal_id: str) -> Option<(MissionProposal, bool)> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, ProposalWriteError } {
+priv fn pf_load_at(path: str, proposal_id: str) -> Option<(MissionProposal, bool)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, ProposalWriteError } {
     pf_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<(MissionProposal, bool)> {
@@ -1374,6 +1375,7 @@ priv fn pf_project_root(path: str, project_id: str) -> str needs {
     host_blood.projects.CheckoutResolver,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, ProposalWriteError } {
     pf_require_existing(path)?
     let row = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

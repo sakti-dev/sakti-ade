@@ -33,7 +33,7 @@ priv layer CcCheckpoint(
 
 priv const CC_HANDOFF: str = "{\"step_id\":\"slice-1\",\"objective\":\"Write output\",\"reference_ids\":[],\"todos\":[{\"id\":\"inspect\",\"text\":\"Inspect input\",\"required\":true},{\"id\":\"optional\",\"text\":\"Optional note\",\"required\":false}],\"acceptance_checks\":[\"test -f out\"]}"
 
-priv fn cc_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cc_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
         sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
@@ -107,7 +107,7 @@ priv fn cc_run(generation: u64) -> CoordinationRun {
     }
 }
 
-priv fn cc_count(path: str, query: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cc_count(path: str, query: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let loaded: Option<i64> = sql.scalar_opt<i64>(query, [])?
         let value = match loaded {

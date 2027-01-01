@@ -47,7 +47,7 @@ priv struct PendingRow {
 
 /// Store the exact approval before the runner observes it. A replay is a
 /// lookup by request ID and is independent of later phase or ref movement.
-pub fn authorize(path: str, mission: str, request: Request) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn authorize(path: str, mission: str, request: Request) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !host_blood.missions.specify.valid_uuid(mission)
         || !host_blood.missions.specify.valid_uuid(request.request_id)
         || !host_blood.missions.specify.valid_uuid(request.review_id) {
@@ -104,7 +104,7 @@ pub fn authorize(path: str, mission: str, request: Request) -> bool needs { std.
     }
 }
 
-pub fn current(path: str, mission: str) -> Option<Receipt> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn current(path: str, mission: str) -> Option<Receipt> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !host_blood.missions.specify.valid_uuid(mission) { fail .InvalidRequest }
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     try {
@@ -132,7 +132,7 @@ pub fn current(path: str, mission: str) -> Option<Receipt> needs { std.sys.Fs, s
     }
 }
 
-pub fn next_pending(path: str) -> Option<Intent> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn next_pending(path: str) -> Option<Intent> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -159,7 +159,7 @@ pub fn next_pending(path: str) -> Option<Intent> needs { std.sys.Fs, std.sys.Clo
     } catch { _ => fail Error.StoreUnavailable }
 }
 
-pub fn finish(path: str, intent: Intent, result: Result<str, Error>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn finish(path: str, intent: Intent, result: Result<str, Error>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let (phase, commit, blocker): (str, sql.Val, sql.Val) = match result {
         .Ok(oid) => ("done", sql.text(oid), sql.Val.Null),

@@ -5,36 +5,36 @@ namespace host_blood.projects
 priv const STORE_PROJECTS_SCHEMA: str = "CREATE TABLE projects (project_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL)"
 
 /// Create an empty Host-schema database at `path`.
-priv fn store_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn store_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(STORE_PROJECTS_SCHEMA)?
     }
 }
 
 /// Seed one `projects` row the way the Host's own migrations and tests do.
-priv fn store_seed_fixture(path: str, project_id: str, name: str, root_path: str, common_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn store_seed_fixture(path: str, project_id: str, name: str, root_path: str, common_dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [sql.text(project_id), sql.text(name), sql.text(root_path), sql.text(common_dir)])?
     }
 }
 
 /// Read a stored `project_id` straight from the file, outside the store layer.
-priv fn store_read_project_id(path: str, common_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn store_read_project_id(path: str, common_dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>("SELECT project_id FROM projects WHERE common_dir = ?", [sql.text(common_dir)])?
     }
 }
 
-priv fn store_list(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { ProjectError } {
+priv fn store_list(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ProjectError } {
     provide { SqliteStore(path) } { Store.list()? }
 }
 
-priv fn store_register(path: str, checkout: Checkout, project_id: str) -> Registration needs { std.sys.Fs, std.sys.Clock } fails { ProjectError } {
+priv fn store_register(path: str, checkout: Checkout, project_id: str) -> Registration needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ProjectError } {
     provide { SqliteStore(path) } { Store.register(checkout, project_id)? }
 }
 
 test "SqliteStore lists Host-schema projects in rowid order" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("host-projects-list")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("projects.db")?
@@ -52,7 +52,7 @@ test "SqliteStore lists Host-schema projects in rowid order" {
 }
 
 test "SqliteStore registers a checkout once and returns the stored project" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("host-projects-register")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("projects.db")?
@@ -76,7 +76,7 @@ test "SqliteStore registers a checkout once and returns the stored project" {
 }
 
 test "SqliteStore leaves no row behind when a registration cannot be inserted" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("host-projects-conflict")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("projects.db")?
@@ -96,7 +96,7 @@ test "SqliteStore leaves no row behind when a registration cannot be inserted" {
 }
 
 test "SqliteStore reports an unavailable store without creating a database" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("host-projects-missing")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("missing.db")?

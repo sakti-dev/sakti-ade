@@ -162,19 +162,19 @@ priv fn rw_init(root: str, doc: str, work: str) -> str needs { std.sys.Process, 
     std.path.resolve(root) ?? root
 }
 
-priv fn rw_exec(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rw_exec(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn rw_exec_plain(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rw_exec_plain(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn rw_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rw_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(statement, [])?
@@ -182,7 +182,7 @@ priv fn rw_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.C
     value ?? -1i64
 }
 
-priv fn rw_gate_approved(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rw_gate_approved(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>("SELECT approved_revision FROM mission_delivery_gate WHERE mission_id='${RW_MISSION}'", [])?
@@ -190,7 +190,7 @@ priv fn rw_gate_approved(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } f
     value ?? -1i64
 }
 
-priv fn rw_seed(path: str, repo_a: str, repo_b: str, repo_c: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rw_seed(path: str, repo_a: str, repo_b: str, repo_c: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     rw_exec_plain(path, RW_SCHEMA)?
     rw_exec(path, "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,'A',?,?)", [
         sql.text(RW_PROJECT_A),

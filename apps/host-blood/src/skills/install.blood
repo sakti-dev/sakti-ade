@@ -385,7 +385,7 @@ priv fn save_origin(
     skill_id: str,
     revision: u64,
     fingerprint: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InstallError } {
     install_require_exists(path)?
     let changed = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -421,7 +421,7 @@ priv fn save_install_request(
     external_id: str,
     skill_id: str,
     revision: u64,
-) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InstallError } {
     install_require_exists(path)?
     let changed = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -451,7 +451,7 @@ priv fn insert_files(
     skill_id: str,
     revision: u64,
     files: Vec<CollectedFile>,
-) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InstallError } {
     if files.is_empty() { return () }
     install_require_exists(path)?
     let _ = try {
@@ -482,7 +482,7 @@ priv fn registry_item(skill_id: str) -> SkillItem needs { Registry } fails { Ins
     fail .NotFound
 }
 
-priv fn head_revision(path: str, skill_id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+priv fn head_revision(path: str, skill_id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InstallError } {
     install_require_exists(path)?
     let loaded = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -507,7 +507,7 @@ priv fn head_revision(path: str, skill_id: str) -> Option<u64> needs { std.sys.F
     loaded
 }
 
-priv fn file_content(path: str, skill_id: str, revision: u64, file_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+priv fn file_content(path: str, skill_id: str, revision: u64, file_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InstallError } {
     install_require_exists(path)?
     let loaded = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -557,6 +557,7 @@ priv fn sync_enabled(skill_id: str, revision: u64, enabled: bool, seed: str) nee
 
 priv fn install_skill_outcome(path: str, request: InstallSkillSource) -> InstallOutcome needs {
     Registry, SkillFs, PackageSource, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { InstallError } {
     let .Some(request_id) = canonical_uuid_text(request.request_id) else { fail .InvalidRequest }
     let .Some(source) = canonical_repository(request.source) else { fail .InvalidRequest }
@@ -621,6 +622,7 @@ priv fn install_skill_outcome(path: str, request: InstallSkillSource) -> Install
 
 priv fn install_skill(path: str, request: InstallSkillSource) -> SkillItem needs {
     Registry, SkillFs, PackageSource, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { InstallError } {
     install_skill_outcome(path, request)?.item
 }
@@ -630,6 +632,7 @@ priv fn install_skill(path: str, request: InstallSkillSource) -> SkillItem needs
 /// the existing origin check returns the current stable skills ID.
 priv fn install_source_skill(path: str, source: str, slug: str) -> InstallOutcome needs {
     Registry, SkillFs, PackageSource, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { InstallError } {
     let .Some(canonical) = canonical_repository(source) else { fail .InvalidRequest }
     if !valid_skill_slug(slug.clone()) { fail .InvalidRequest }
@@ -644,7 +647,7 @@ priv fn install_source_skill(path: str, source: str, slug: str) -> InstallOutcom
 
 // --- Adoption of existing Rust managed skills --------------------------------
 
-priv fn legacy_managed_rows(path: str) -> Vec<LegacyManaged> needs { std.sys.Fs, std.sys.Clock } {
+priv fn legacy_managed_rows(path: str) -> Vec<LegacyManaged> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return [] }
     let legacy = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -693,6 +696,7 @@ priv fn register_valid_name(name: str) -> bool {
 
 priv fn adopt_one(path: str, data_dir: str, legacy: LegacyManaged) needs {
     Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { InstallError } {
     let .Some(skill_id) = canonical_uuid_text(legacy.id) else { return () }
     let source = ascii_lower(legacy.source)
@@ -772,6 +776,7 @@ priv fn adopt_one(path: str, data_dir: str, legacy: LegacyManaged) needs {
 
 priv fn adopt_managed(path: str, data_dir: str) needs {
     Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { InstallError } {
     let rows = legacy_managed_rows(path)
     for legacy in rows.view_of() {
@@ -784,6 +789,7 @@ priv fn adopt_managed(path: str, data_dir: str) needs {
 
 priv fn read_pinned_skill(path: str, request: ReadPinnedSkill) -> PinnedSkillDocument needs {
     Registry, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { InstallError } {
     let .Some(skill_id) = canonical_uuid_text(request.skill_id.clone()) else { fail .InvalidRequest }
     let file_path = match request.path {
@@ -822,6 +828,7 @@ pub fn read_pinned_revision(
     path: str, skill_id: str, revision: u64, file_path: str,
 ) -> PinnedSkillDocument needs {
     Registry, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { InstallError } {
     read_pinned_skill(path, ReadPinnedSkill {
         skill_id: skill_id.clone(), path: .Some(file_path.clone()), revision: .Some(revision),
@@ -830,7 +837,7 @@ pub fn read_pinned_revision(
 
 // --- Local inventory and publication -----------------------------------------
 
-priv fn local_enabled(path: str, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn local_enabled(path: str, id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     let present = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -864,6 +871,7 @@ pub fn local_meta_name(markdown: str, slug: str) -> (str, str) {
 
 priv fn scan_local(path: str, roots: Vec<str>) -> Vec<LocalEntry> needs {
     SkillFs, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { InstallError } {
     let entries: Vec<LocalEntry> = []
     let seen: Vec<str> = []
@@ -899,7 +907,7 @@ priv fn local_item(entry: LocalEntry, enabled: bool) -> LocalSkillItem {
     }
 }
 
-priv fn local_origin(path: str, id: str) -> Option<OriginRow> needs { std.sys.Fs, std.sys.Clock } {
+priv fn local_origin(path: str, id: str) -> Option<OriginRow> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     let origin = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -913,6 +921,7 @@ priv fn local_origin(path: str, id: str) -> Option<OriginRow> needs { std.sys.Fs
 
 priv fn publish_local_entry(path: str, entry: LocalEntry) needs {
     Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { InstallError } {
     let state = WalkState { entries: 0u64, bytes: 0u64, markdown: .None, files: [] }
     walk_tree(entry.directory.clone(), "", 0u64, mut state)?
@@ -969,6 +978,7 @@ priv fn local_roles() -> Vec<host_blood.contracts.ToolkitRole> {
 
 priv fn publish_local_inventory(path: str, roots: Vec<str>, _data_dir: str) -> Vec<LocalSkillItem> needs {
     Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { InstallError } {
     let entries = scan_local(path, roots)?
     let listed: Vec<LocalSkillItem> = []
@@ -981,7 +991,7 @@ priv fn publish_local_inventory(path: str, roots: Vec<str>, _data_dir: str) -> V
 
 priv fn set_local_enabled_skill(
     path: str, id: str, enabled: bool, roots: Vec<str>,
-) -> LocalSkillItem needs { Registry, SkillFs, std.sys.Fs, std.sys.Clock } fails { InstallError } {
+) -> LocalSkillItem needs { Registry, SkillFs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InstallError } {
     let entries = scan_local(path, roots)?
     let found: Option<LocalEntry> = .None
     for entry in entries.view_of() {
@@ -1021,7 +1031,7 @@ priv fn set_local_enabled_skill(
 /// Project/role selections against the selected revisions.
 priv fn publish_project_inventory(
     path: str, approval_key: str, project_id: str, workflow_json: str, _data_dir: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { InstallError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InstallError } {
     publish_workflow(path, approval_key, project_id, workflow_json) catch {
         SkillError.InvalidRequest => fail .InvalidRequest,
         SkillError.UnknownSkill => fail .NotFound,
@@ -1037,6 +1047,7 @@ priv fn publish_project_inventory(
 /// over the shared Host database.
 pub layer SkillInstall.Sqlite(path: str): SkillInstall needs {
     Registry, SkillFs, PackageSource, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn installed(source: str, slug: str) -> bool fails { InstallError } {
         let .Some(canonical) = canonical_repository(source) else { return false }

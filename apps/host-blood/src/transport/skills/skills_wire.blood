@@ -335,7 +335,7 @@ priv fn skill_source_wire_ctx(action: str, ctx: RequestCtx) -> str needs {
 
 @export("sakti_iroh_adopt_skills")
 pub fn adopt_skills() -> i32 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
         let .Some(data_dir) = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") else { return 0 }
         let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return -1
         provide {

@@ -32,7 +32,7 @@ priv fn permission_require_existing(path: str) needs { std.sys.Fs } fails { Stor
 priv fn permission_preference_io(
     path: str,
     mode: Option<host_blood.contracts.PermissionMode>,
-) -> host_blood.contracts.PermissionMode needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+) -> host_blood.contracts.PermissionMode needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     permission_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         match mode {
@@ -84,7 +84,7 @@ priv fn permission_preference_io(
 pub fn permission_preference(
     path: str,
     mode: Option<host_blood.contracts.PermissionMode>,
-) -> host_blood.contracts.PermissionMode needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+) -> host_blood.contracts.PermissionMode needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     permission_preference_io(path, mode) catch {
         _ => fail .Unavailable,
     }

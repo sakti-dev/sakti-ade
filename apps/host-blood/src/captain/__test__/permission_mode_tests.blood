@@ -25,19 +25,19 @@ CREATE TABLE blood_multi_permission_modes (
 );
 """
 
-priv fn pm_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pm_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
 }
 
-priv fn pm_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pm_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn pm_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pm_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<str> = sql.scalar_opt<str>(statement, [])?
         value ?? ""
@@ -45,7 +45,7 @@ priv fn pm_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.
 }
 
 test "Captain preference defaults, persists across reopen, and leaves Mission and Worker rows alone" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("plan-permission-mode")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -89,7 +89,7 @@ test "Captain preference defaults, persists across reopen, and leaves Mission an
 }
 
 test "Captain preference refuses an undecodable stored mode and preserves a seeded identity" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("plan-permission-seeded")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

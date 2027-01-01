@@ -21,19 +21,19 @@ ${SKILL_REGISTRY_SQLITE_SCHEMA}
 ${SKILL_INSTALL_SQLITE_SCHEMA}
 """
 
-priv fn i_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn i_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(I_FIXTURE_SCHEMA)?
     }
 }
 
-priv fn i_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn i_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
 }
 
-priv fn i_count(path: str, table: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn i_count(path: str, table: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
         value ?? -1i64
@@ -57,7 +57,7 @@ priv fn i_package(root: str, slug: str, body: str, notes: str) needs { std.sys.F
 }
 
 test "install: idempotent request and source identity, pinned support reads survive source edits" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-install")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -150,7 +150,7 @@ test "install: idempotent request and source identity, pinned support reads surv
 }
 
 test "install: invalid source and slug fail before package acquisition" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-install-invalid")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -182,7 +182,7 @@ test "install: invalid source and slug fail before package acquisition" {
 }
 
 test "adopt: preserves stable ID and enablement, skips missing content, and replays safely" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-adopt")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -257,7 +257,7 @@ test "adopt: preserves stable ID and enablement, skips missing content, and repl
 }
 
 test "local inventory: publishes stable revision and syncs enablement" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-local")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -295,7 +295,7 @@ test "local inventory: publishes stable revision and syncs enablement" {
 }
 
 test "role glue: Plan and Specify list and read enabled skills by name" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-role")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -338,7 +338,7 @@ test "role glue: Plan and Specify list and read enabled skills by name" {
 }
 
 test "canonical source install is idempotent and shares registry enablement" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-source")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

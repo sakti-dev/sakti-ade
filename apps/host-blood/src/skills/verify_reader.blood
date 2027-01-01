@@ -97,6 +97,7 @@ pub fn verify_skill_tool(
     tool: str, args_json: str, root: str, roots: Vec<str>,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if tool != "skill.read" { return vr_refused("unknown_tool") }
     let request = verify_skill_request(tool, args_json) ?? return vr_refused("invalid_request")
@@ -109,6 +110,7 @@ priv fn vr_read(
     root: str, roots: Vec<str>, name: str,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     Registry, SkillInstall, SkillFs, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let skills_root = builtin_skills_root(root.clone())
     let catalog_opt = vr_catalog(root.clone(), roots.clone())
@@ -165,6 +167,7 @@ priv fn vr_read(
 /// `None` when the store is unavailable.
 priv fn vr_enabled(root: str, entry: VerifySkillEntry) -> Option<bool> needs {
     Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if entry.local { return vr_local_enabled(std.path.join(root, "host.sqlite3"), entry.id) }
     let views = vr_managed_views(root) ?? return .None
@@ -201,6 +204,7 @@ priv fn vr_content(root: str, entry: VerifySkillEntry, path: str) -> Option<str>
 /// `None` for an empty catalog or an unreadable store.
 priv fn vr_catalog(root: str, roots: Vec<str>) -> Option<Vec<VerifySkillEntry>> needs {
     Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let inventory = vr_inventory(root, roots)?
     let names: Vec<str> = []
@@ -219,6 +223,7 @@ priv fn vr_catalog(root: str, roots: Vec<str>) -> Option<Vec<VerifySkillEntry>> 
 /// description from the live SKILL.md; Registry-only skills from the Registry.
 priv fn vr_inventory(root: str, roots: Vec<str>) -> Option<Vec<VerifySkillEntry>> needs {
     Registry, SkillFs, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let views = vr_managed_views(root.clone())?
     let local_ids = vr_local_enablement(std.path.join(root.clone(), "host.sqlite3"))?
@@ -293,6 +298,7 @@ priv struct VrManagedView {
 /// Registry schema is absent. Rust Verify reads the legacy table directly.
 priv fn vr_managed_views(root: str) -> Option<Vec<VrManagedView>> needs {
     Registry, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let views = Registry.list_managed() catch {
         _ => return vr_legacy_managed(std.path.join(root, "host.sqlite3")),
@@ -323,7 +329,7 @@ priv struct VrLocalIdRow {
     pub id: str,
 }
 
-priv fn vr_legacy_managed(path: str) -> Option<Vec<VrManagedView>> needs { std.sys.Fs, std.sys.Clock } {
+priv fn vr_legacy_managed(path: str) -> Option<Vec<VrManagedView>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     let managed = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -368,7 +374,7 @@ priv fn vr_regular_file(path: str) -> bool needs { SkillFs } {
 }
 
 /// Rust `list_local_skill_enablement`.
-priv fn vr_local_enablement(path: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } {
+priv fn vr_local_enablement(path: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     let ids = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -390,7 +396,7 @@ priv fn vr_local_enablement(path: str) -> Option<Vec<str>> needs { std.sys.Fs, s
 }
 
 /// Rust `local_skill_enabled`.
-priv fn vr_local_enabled(path: str, id: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
+priv fn vr_local_enabled(path: str, id: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     let enabled = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

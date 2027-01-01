@@ -355,6 +355,7 @@ priv fn wr_sql_insert_result(
 /// evidence, decision precedence and transactional rechecks belong to the role.
 pub fn workspace_recovery_candidate_rows(path: str, query: str) -> Vec<WorkspaceRecoveryCandidate> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
     let fetched = try {
@@ -394,7 +395,7 @@ priv fn wr_result_valid(result: WorkspaceRecoveryResult) -> bool {
 /// return `.None`; corrupted or absent state is a store error.
 pub fn stored_workspace_recovery_receipt(
     path: str, request_id: str, target: WorkspaceRecoveryTarget,
-) -> Option<WorkspaceRecoveryResult> needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
+) -> Option<WorkspaceRecoveryResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { WorkspaceRecoveryError } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -415,7 +416,7 @@ pub fn stored_workspace_recovery_receipt(
 /// Returns the canonical target order for this request.
 pub fn claim_workspace_recovery_request(
     path: str, submission: WorkspaceRecoverySubmission,
-) -> Vec<WorkspaceRecoveryTarget> needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
+) -> Vec<WorkspaceRecoveryTarget> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { WorkspaceRecoveryError } {
     let .Some(items) = canonical_workspace_recovery_items(submission.clone()) else { fail .Invalid }
     let request_id = submission.request_id.clone()
     let canonical = std.json.encode(items.clone())
@@ -494,6 +495,7 @@ pub fn resume_workspace_recovery(
     path: str, submission: WorkspaceRecoverySubmission,
 ) -> WorkspaceRecoveryReceipt needs {
     std.sys.Fs, std.sys.Clock, WorkspaceRecoveryRoles,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     let items = claim_workspace_recovery_request(path.clone(), submission.clone())?
     let request_id = submission.request_id.clone()
@@ -563,6 +565,7 @@ pub fn workspace_recovery_route_at(
     db_path: str, route: IrohRoute, text: str,
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Clock, WorkspaceRecoveryRoles,
+    std.sys.Random,
 } {
     if route.path == "/v1/workspace/recovery" {
         if route.method != "GET" {
@@ -607,6 +610,7 @@ pub fn workspace_recovery_envelope(
     db_path: str, text: str,
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Clock, WorkspaceRecoveryRoles,
+    std.sys.Random,
 } {
     let route = std.json.decode<IrohRoute>(text) ?? return .None
     workspace_recovery_route_at(db_path, route, text)

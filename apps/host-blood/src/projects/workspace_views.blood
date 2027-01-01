@@ -51,6 +51,7 @@ pub layer host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(path: str): h
     host_blood.projects.CheckoutResolver,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn find(project_id: str) -> host_blood.toolkits.workspace.WorkspaceMember fails { host_blood.toolkits.workspace.ViewError } {
         if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }

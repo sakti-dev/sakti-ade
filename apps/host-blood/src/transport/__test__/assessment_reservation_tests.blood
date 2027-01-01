@@ -101,20 +101,20 @@ priv struct ArpExpected {
     pub prompt: str,
 }
 
-priv fn arp_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn arp_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn arp_text_cell(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn arp_text_cell(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
 }
 
-priv fn arp_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn arp_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
@@ -134,7 +134,7 @@ priv fn arp_is_empty(path: str) -> bool needs { std.sys.Fs } {
     entries.is_empty()
 }
 
-priv fn arp_worker_fixture(dir: str) -> ArpFixture needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+priv fn arp_worker_fixture(dir: str) -> ArpFixture needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
     let raw_root = std.path.join(dir, "worker-data")
     std.sys.Fs.create_dir_mode(raw_root.clone(), 0o700)?
     let root = std.path.resolve(raw_root.clone()) ?? raw_root.clone()
@@ -172,7 +172,7 @@ INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_ve
     }
 }
 
-priv fn arp_worker_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn arp_worker_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<ArpExpected> {
             let assignment = host_blood.missions.recovery.worker_assessment_assignment(
@@ -193,7 +193,7 @@ priv fn arp_worker_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs
     }
 }
 
-priv fn arp_merge_fixture(dir: str) -> ArpFixture needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+priv fn arp_merge_fixture(dir: str) -> ArpFixture needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
     let raw_root = std.path.join(dir, "merge-data")
     std.sys.Fs.create_dir_mode(raw_root.clone(), 0o700)?
     let root = std.path.resolve(raw_root.clone()) ?? raw_root.clone()
@@ -336,7 +336,7 @@ priv fn arp_merge_fixture(dir: str) -> ArpFixture needs { std.sys.Fs, std.os.Lib
     }
 }
 
-priv fn arp_merge_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn arp_merge_expected(path: str) -> Option<ArpExpected> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<ArpExpected> {
             let assignment = host_blood.missions.merge_assessment_assignment(

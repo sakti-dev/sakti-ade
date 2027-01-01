@@ -230,25 +230,25 @@ priv layer FakeWait(
     }
 }
 
-priv fn ad_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ad_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }
 }
 
-priv fn ad_exec_params(path: str, query: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ad_exec_params(path: str, query: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(query, params)?
     }
 }
 
-priv fn ad_opt_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ad_opt_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(query, [])?
     }
 }
 
-priv fn ad_int(path: str, query: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ad_int(path: str, query: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let loaded: Option<i64> = sql.scalar_opt<i64>(query, [])?
         match loaded {
@@ -261,6 +261,7 @@ priv fn ad_int(path: str, query: str) -> i64 needs { std.sys.Fs, std.sys.Clock }
 priv fn ad_fixture(base: str) -> str needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(base, "data")
     std.sys.Fs.create_dir_mode(root, 0o700)?
@@ -273,6 +274,7 @@ priv fn ad_fixture(base: str) -> str needs {
 priv fn ad_seed_run(path: str, script_id: str, turn_id: str) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     ad_exec_params(
         path,

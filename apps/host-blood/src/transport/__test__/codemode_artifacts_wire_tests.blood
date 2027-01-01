@@ -22,7 +22,7 @@ priv struct CawSliceReply {
     pub body: host_blood.toolkits.codemode.CodemodeOverflowSlice,
 }
 
-priv fn caw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn caw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
@@ -33,7 +33,7 @@ INSERT INTO codemode_overflow_artifacts(artifact_id,scope,conversation_id,turn_i
 VALUES('one','worker','chat','turn',NULL,'one.txt',14,3)
 """
 
-priv fn caw_fixture(temp: std.test.TempDir) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+priv fn caw_fixture(temp: std.test.TempDir) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(temp.path(), "data")
     std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
     let database = std.path.join(root.clone(), "host.sqlite3")
@@ -48,12 +48,13 @@ priv fn caw_fixture(temp: std.test.TempDir) -> str needs { std.sys.Fs, std.sys.C
 
 priv fn caw_dispatch(method: str, path: str) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     codemode_artifacts_route(IrohRoute { method: method.clone(), path: path.clone() })
 }
 
 test "artifact route reads a slice, honors strict queries, and refuses invalid or missing paths" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifacts-wire")?
         defer std.test.TempDir.close_quiet(move temp)
         let root = caw_fixture(temp)?
@@ -102,7 +103,7 @@ test "artifact route reads a slice, honors strict queries, and refuses invalid o
 }
 
 test "artifact route returns 500 for a malformed stored path or foreign artifact directory" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifacts-wire-refuse")?
         defer std.test.TempDir.close_quiet(move temp)
         let root = caw_fixture(temp)?

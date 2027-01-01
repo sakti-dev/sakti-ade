@@ -127,13 +127,13 @@ CREATE TABLE chat_stream_events(
 );
 """
 
-priv fn sp_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn sp_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(SP_SCHEMA)?
     }
 }
 
-priv fn sp_seed_mission(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn sp_seed_mission(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec("INSERT INTO mission_proposals (proposal_id, origin_id, current_revision) VALUES (?, ?, 1)", [
             sql.text("p-1"),
@@ -154,20 +154,20 @@ priv fn sp_seed_mission(path: str) needs { std.sys.Fs, std.sys.Clock } fails { s
     }
 }
 
-priv fn sp_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn sp_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
     }
 }
 
-priv fn sp_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn sp_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
 }
 
-priv fn sp_seed_legacy_revision(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn sp_seed_legacy_revision(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let content = "{\"markdown\":\"old body\",\"projects\":[{\"project_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"markdown\":\"\"}],\"deliverables\":[]}"
         let _ = sql.exec("INSERT INTO specify_revisions(mission_id,revision,origin,source_turn_id,content) VALUES(?,1,'user',NULL,?)", [
@@ -180,7 +180,7 @@ priv fn sp_seed_legacy_revision(path: str) needs { std.sys.Fs, std.sys.Clock } f
     }
 }
 
-priv fn sp_start(path: str, request_id: str, turn_id: str, text: str, revision: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError } {
+priv fn sp_start(path: str, request_id: str, turn_id: str, text: str, revision: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random } fails { StoreError } {
     provide { Store.Sqlite(path) } {
         Store.start(SP_MISSION, request_id, turn_id, text, "{}", revision, 1_700_000_000_000)?
     }
@@ -200,7 +200,7 @@ priv fn sp_proposal(markdown: str) -> Proposal {
     }
 }
 
-priv fn sp_approval_schema(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn sp_approval_schema(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script("""
     CREATE TABLE codemode_pending_approvals (
@@ -238,7 +238,7 @@ priv fn sp_seed_approval(
     turn_id: str,
     status: str,
     created_ms: i64,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO codemode_pending_approvals(
@@ -270,7 +270,7 @@ priv fn sp_seed_approval(
     }
 }
 
-priv fn sp_approval_status(path: str, approval_id: str, status: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn sp_approval_status(path: str, approval_id: str, status: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "UPDATE codemode_pending_approvals SET status=?, resolved_ms=created_ms
@@ -284,7 +284,7 @@ priv fn sp_approval_status(path: str, approval_id: str, status: str) needs { std
 }
 
 test "Store.start keeps exact text, replays an identical request, and refuses overlap or conflict" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("specify-lifecycle-start")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -333,7 +333,7 @@ test "Store.start keeps exact text, replays an identical request, and refuses ov
 }
 
 test "Store writes transcript and activity together and recovery retains partial text" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("specify-lifecycle-recovery")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -372,7 +372,7 @@ test "Store writes transcript and activity together and recovery retains partial
 }
 
 test "Store stages a proposal, publishes only after completion, and confirms the exact revision" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("specify-lifecycle-review")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -439,7 +439,7 @@ test "Store stages a proposal, publishes only after completion, and confirms the
 }
 
 test "Store saves and reads back an approved check without changing its path" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("specify-lifecycle-check")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -467,7 +467,7 @@ test "Store saves and reads back an approved check without changing its path" {
 }
 
 test "Store reads an old revision without a verification check as absent" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("specify-lifecycle-legacy")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

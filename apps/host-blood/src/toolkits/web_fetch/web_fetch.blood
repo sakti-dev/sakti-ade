@@ -172,6 +172,7 @@ pub layer WebReader.Native(
     std.sys.Random,
     std.sys.TlsRoots,
     http.HostLookup,
+    tls.Tls,
 } {
     fn fetch(request: WebReaderRequest) -> WebReaderPage fails { WebFetchError } {
         if host_blood.toolkits.codemode.Cancellation.requested(scope.clone()) {

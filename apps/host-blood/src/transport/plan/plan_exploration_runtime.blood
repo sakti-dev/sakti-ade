@@ -86,6 +86,7 @@ priv fn drive_exploration(
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
     std.sys.Clock, std.sys.Env, std.sys.Fs,
+    std.sys.Random,
 } {
     let started = host_blood.captain.begin_with_context(request_id, context.clone(), .Some(binding.clone())) catch {
         host_blood.captain.RunError.AlreadyFinished => return 0,
@@ -206,7 +207,7 @@ priv struct PlanCancelEnvelope {
     pub body: host_blood.captain.PlanCancelRequest,
 }
 
-priv fn plan_exploration_route_ctx(ctx: RequestCtx) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn plan_exploration_route_ctx(ctx: RequestCtx) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if ctx.param("exploration_id") is .Some(raw_exploration) {
         let exploration = host_blood.captain.request_uuid(raw_exploration) ?? return .Some(iroh_error(400, "invalid_request"))
         let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return .Some(iroh_error(503, "store_unavailable"))
@@ -240,6 +241,7 @@ priv fn run_pinned_plan(path: str, turn: host_blood.captain.Turn) -> i32 needs {
     host_blood.captain.Store,
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
     std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     let pins: Vec<host_blood.captain.EvidencePin> = []
     let request = turn.submission.request_id

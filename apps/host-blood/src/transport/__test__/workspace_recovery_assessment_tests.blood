@@ -134,7 +134,7 @@ priv layer WravPiIdentity: host_blood.agents.providers.pi.PiIdentityResolver {
     }
 }
 
-priv fn wrav_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrav_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
@@ -142,7 +142,7 @@ priv fn wrav_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock }
 
 priv fn wrav_exec_params(
     path: str, statement: str, params: [sql.Val],
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, params)?
     }
@@ -150,7 +150,7 @@ priv fn wrav_exec_params(
 
 priv fn wrav_int(
     path: str, statement: str, params: [sql.Val],
-) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(statement, params)?
     }
@@ -159,13 +159,13 @@ priv fn wrav_int(
 
 priv fn wrav_text(
     path: str, statement: str, params: [sql.Val],
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, params)?
     }
 }
 
-priv fn wrav_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrav_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     wrav_exec(path.clone(), WRAV_SCHEMA)?
     wrav_exec_params(
         path.clone(),

@@ -61,6 +61,7 @@ priv fn vi_normalize_selection(raw: str) -> Option<(host_blood.contracts.Selecti
 
 priv fn vi_next_initial(path: str) -> Option<VerifyInitialRun> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { VerifyChatError } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     try {
@@ -168,6 +169,7 @@ priv fn vi_initial_current(tx: sql.Tx, run: VerifyInitialRun, state: str) -> boo
 
 priv fn vi_claim_initial(path: str, run: VerifyInitialRun) -> bool needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { VerifyChatError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Store }
     try {
@@ -185,6 +187,7 @@ priv fn vi_claim_initial(path: str, run: VerifyInitialRun) -> bool needs {
 
 priv fn vi_append_initial(path: str, run: VerifyInitialRun, delta: str) -> bool needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { VerifyChatError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Store }
     try {
@@ -331,6 +334,7 @@ priv fn vi_run_approved_check(
     path: str, run: VerifyInitialRun, spec: str,
 ) -> Result<(Option<str>, Option<ReviewFindingReceipt>), str> needs {
     host_blood.projects.onboarding.Review, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } {
     let .Some(check) = host_blood.missions.build.specification_verification_check(spec.clone()) else {
         return .Ok((.None, .None))
@@ -415,6 +419,7 @@ priv fn vi_run_approved_check(
 
 priv layer ViInitialObserver(path: str, run: VerifyInitialRun): host_blood.agents.runtime.AgentObserver needs {
     std.sys.Fs, std.sys.Clock, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Random,
 } {
     fn check_continue(_request_id: str, checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
         if checkpoint == host_blood.agents.runtime.CHECKPOINT_LOOP_TOP && vi_initial_stopped(run) {

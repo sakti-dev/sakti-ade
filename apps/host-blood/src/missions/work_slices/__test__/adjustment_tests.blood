@@ -82,20 +82,20 @@ priv fn ad_request(
     }
 }
 
-priv fn ad_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ad_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn ad_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ad_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
     }
 }
 
-priv fn ad_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ad_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
@@ -110,7 +110,7 @@ priv fn ad_seed_slice(
     state: str,
     attempt_id: Option<str>,
     error_code: Option<str>,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let attempt_param = match attempt_id {
             .Some(value) => sql.text(value),
@@ -141,7 +141,7 @@ priv fn ad_seed_slice(
     }
 }
 
-priv fn ad_fixture(path: str, graph: Graph) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ad_fixture(path: str, graph: Graph) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(AD_HOST_SCHEMA)?
         let _ = sql.exec_script(MULTI_SCHEDULER_SQLITE_SCHEMA)?

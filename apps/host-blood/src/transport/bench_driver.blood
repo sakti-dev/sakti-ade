@@ -279,7 +279,7 @@ priv fn bench_seed_mission(
     .Ok(mission_id)
 }
 
-priv fn bench_count(db_path: str, query: str, param: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+priv fn bench_count(db_path: str, query: str, param: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let out: Option<i64> = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
             sql.scalar<i64>(query, [sql.text(param)])?
@@ -296,7 +296,7 @@ priv struct BenchTextRow {
     pub value: str,
 }
 
-priv fn bench_latest_specify_turn_done(db_path: str, mission_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn bench_latest_specify_turn_done(db_path: str, mission_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let out: Option<Option<BenchTextRow>> = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
             sql.query_opt<BenchTextRow>(
@@ -360,6 +360,7 @@ pub fn run_bench_mission(req: BenchMissionRequest) -> Result<eval_trace.EvalTrac
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
     std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
     host_blood.toolkits.scripts.ScriptBridge, workspace_layer.XattrBridge,
+    tls.Tls,
 } {
     let started_ns = std.sys.Clock.now()
     if !bench_valid_mode(req.mode.clone()) {

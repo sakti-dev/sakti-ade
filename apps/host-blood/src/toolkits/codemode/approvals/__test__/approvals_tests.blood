@@ -87,25 +87,25 @@ CREATE TABLE IF NOT EXISTS chat_stream_events(
 );
 """
 
-priv fn cmappr_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cmappr_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }
 }
 
-priv fn cmappr_exec_params(path: str, query: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cmappr_exec_params(path: str, query: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(query, params)?
     }
 }
 
-priv fn cmappr_opt_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cmappr_opt_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(query, [])?
     }
 }
 
-priv fn cmappr_int(path: str, query: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cmappr_int(path: str, query: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let loaded: Option<i64> = sql.scalar_opt<i64>(query, [])?
         match loaded {
@@ -118,7 +118,7 @@ priv fn cmappr_int(path: str, query: str) -> i64 needs { std.sys.Fs, std.sys.Clo
 priv fn cmappr_activity(
     path: str,
     seq: i64,
-) -> Option<host_blood.conversations.Activity> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> Option<host_blood.conversations.Activity> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let .Some(text) = sql.scalar_opt<str>(
             "SELECT envelope FROM chat_stream_events WHERE seq=?",
@@ -140,6 +140,7 @@ priv fn cmappr_seed_run(
 ) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     cmappr_exec_params(
         path,
@@ -163,6 +164,7 @@ priv fn cmappr_seed_call(
 ) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     cmappr_exec_params(
         path,
@@ -188,6 +190,7 @@ priv fn cmappr_seed_pending(
 ) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     cmappr_exec_params(
         path,
@@ -222,6 +225,7 @@ priv fn cmappr_seed_pending(
 priv fn cmappr_fixture(base: str) -> str needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(base, "data")
     std.sys.Fs.create_dir_mode(root, 0o700)?
@@ -802,7 +806,7 @@ test "Specify approval events commit with receipts and replay once" {
 }
 
 test "pending approval reader scopes exact Specify conversation, turn and pending status" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("codemode-pending-reader")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = cmappr_fixture(temp.path())?

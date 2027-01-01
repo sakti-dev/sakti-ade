@@ -53,7 +53,7 @@ test "format_layer_receipt emits nothing for pruned calls and clear metadata for
 }
 
 test "workspace_undo enforces stale-attempt, read-only, cascade, isolation, and redo guardrails" {
-    provide { std.sys.Clock.Live, StubOverlay, ActiveGuard } {
+    provide { std.sys.Clock.Live, StubOverlay, ActiveGuard, std.sys.Random.Live } {
         provide { sql.sqlite.Memory } {
             workspace_layer.migrate_schema()?
             workspace_layer.insert_base(workspace_layer.WorkspaceBase {

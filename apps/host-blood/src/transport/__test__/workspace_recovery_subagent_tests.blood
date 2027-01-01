@@ -299,7 +299,7 @@ priv layer SgrtAuthority(
 
 priv layer SgrtMutatingAuthority(
     path: str, statement: str,
-): SubagentRecoveryAuthority needs { std.sys.Fs, std.sys.Clock } {
+): SubagentRecoveryAuthority needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn plan_registry_revision(_path: str, _logical_id: str) -> Option<str> {
         .None
     }
@@ -340,6 +340,7 @@ priv layer SgrtMutatingAuthority(
 
 priv fn sgrt_exec(path: str, statement: str) needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
@@ -348,7 +349,7 @@ priv fn sgrt_exec(path: str, statement: str) needs {
 
 priv fn sgrt_params(
     path: str, statement: str, params: [sql.Val],
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, params)?
     }
@@ -356,7 +357,7 @@ priv fn sgrt_params(
 
 priv fn sgrt_text_params(
     path: str, statement: str, params: [sql.Val],
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, params)?
     }
@@ -364,6 +365,7 @@ priv fn sgrt_text_params(
 
 priv fn sgrt_text(path: str, statement: str) -> Option<str> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
@@ -372,6 +374,7 @@ priv fn sgrt_text(path: str, statement: str) -> Option<str> needs {
 
 priv fn sgrt_int(path: str, statement: str) -> i64 needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(statement, [])?
@@ -394,6 +397,7 @@ priv fn sgrt_specify_stamp_for(
     path: str, turn: str, selection: str, allow_completed: bool,
 ) -> str needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     let .Some(raw) = sgrt_text_params(path, SGRT_SPECIFY_STAMP_SQL, [
         sql.text(turn),
@@ -405,6 +409,7 @@ priv fn sgrt_specify_stamp_for(
 
 priv fn sgrt_specify_stamp(path: str, allow_completed: bool) -> str needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     sgrt_specify_stamp_for(
         path, SGRT_TURN.clone(), SGRT_SELECTION.clone(), allow_completed,
@@ -413,6 +418,7 @@ priv fn sgrt_specify_stamp(path: str, allow_completed: bool) -> str needs {
 
 priv fn sgrt_plan_stamp(path: str, parent: str) -> str needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     let .Some(raw) = sgrt_text_params(
         path,
@@ -427,6 +433,7 @@ priv fn sgrt_plan_stamp(path: str, parent: str) -> str needs {
 
 priv fn sgrt_fixture(dir: std.test.TempDir) -> str needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, std.sys.IoError } {
     let path = dir.join("host.sqlite3")?
     sgrt_exec(path.clone(), SGRT_SCHEMA.clone())?
@@ -466,7 +473,7 @@ priv fn sgrt_fixture(dir: std.test.TempDir) -> str needs {
 
 priv fn sgrt_insert_child(
     path: str, child: str, old: str, scope: str, parent: str, stamp: str, args: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     sgrt_params(
         path.clone(),
         "INSERT INTO subagent_runs(id,parent_scope,parent_id,preset,arguments,title,task,status,started_ms)
@@ -502,7 +509,7 @@ priv fn sgrt_insert_child(
 
 priv fn sgrt_default_child(
     path: str, child: str, old: str, stamp: str, args: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     sgrt_insert_child(
         path, child, old, "specify".clone(), SGRT_TURN.clone(), stamp, args,
     )?
@@ -510,7 +517,7 @@ priv fn sgrt_default_child(
 
 priv fn sgrt_claim(
     path: str, request_id: str, mission: str, attempt: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let targets = "[{\"scope\":\"subagent\",\"mission_id\":\"${mission}\",\"attempt_id\":\"${attempt}\"}]"
     sgrt_params(
         path,

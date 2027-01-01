@@ -95,6 +95,7 @@ pub layer VerifyExternalCodeDbDispatcher(
     host_blood.toolkits.codemode.ToolDispatcher,
     host_blood.toolkits.codemode.CodeDbBackend,
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
@@ -127,6 +128,7 @@ pub layer VerifyPinnedToolkitDispatcher(
     host_blood.toolkits.codemode.CodeDbAccess, host_blood.toolkits.codemode.CodeDbBackend,
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,

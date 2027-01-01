@@ -54,6 +54,7 @@ pub fn admit_leader_write(db_path: str, request: LeaderWriteAdmission) -> Leader
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     if !(leader_approval_workspace_mutation(request.tool) || request.tool == "script.manage" || request.tool == "bash") || request.ordinal == 0u32
         || request.timeout_ms == 0u64 || request.script_id.is_empty()

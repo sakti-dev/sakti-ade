@@ -31,6 +31,7 @@ pub layer Git.Host: Git needs {
     host_blood.projects.Store,
     host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     fn apply(intent: Intent) -> str fails { Error } {
         provide { host_blood.toolkits.codemode.NoCancellation, host_blood.missions.MergeAssessmentEvidence.Git } {
@@ -53,6 +54,7 @@ pub fn apply_legacy_merge(fence: LegacyGitFence) -> str needs {
     host_blood.missions.MergeAssessmentEvidence,
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { Error } {
     if fence.job.recovering { fail .ReviewPinChanged }
     let intent = Intent {
@@ -68,6 +70,7 @@ pub fn apply_legacy_merge(fence: LegacyGitFence) -> str needs {
 
 priv fn mg_legacy_current(fence: Option<LegacyGitFence>, root: str, common: str) -> bool needs {
     std.sys.Fs, std.sys.Clock, host_blood.toolkits.codemode.Cancellation,
+    std.sys.Random,
 } {
     let .Some(legacy) = fence else { return true }
     if host_blood.toolkits.codemode.Cancellation.requested(host_blood.contracts.RunScope {
@@ -89,6 +92,7 @@ priv fn mg_apply(intent: Intent, mission_ref: str, legacy: Option<LegacyGitFence
     host_blood.toolkits.codemode.Cancellation,
     host_blood.missions.MergeAssessmentEvidence,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { Error } {
     let request_id = intent.request_id.clone()
     let proof_in = intent.proof.clone()

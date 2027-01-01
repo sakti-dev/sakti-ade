@@ -195,6 +195,7 @@ priv fn obr_document(attempt: str) -> str {
 
 priv fn obr_exec(path: str, statement: str) needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
@@ -205,6 +206,7 @@ priv fn obr_params(
     path: str, statement: str, params: [sql.Val],
 ) needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, params)?
@@ -213,6 +215,7 @@ priv fn obr_params(
 
 priv fn obr_text(path: str, statement: str) -> Option<str> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
@@ -221,6 +224,7 @@ priv fn obr_text(path: str, statement: str) -> Option<str> needs {
 
 priv fn obr_int(path: str, statement: str) -> i64 needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(statement, [])?
@@ -230,6 +234,7 @@ priv fn obr_int(path: str, statement: str) -> i64 needs {
 
 priv fn obr_set_document(path: str, _attempt: str, document: str) needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     obr_params(
         path,
@@ -243,6 +248,7 @@ priv fn obr_set_document(path: str, _attempt: str, document: str) needs {
 
 priv fn obr_fixture(dir: std.test.TempDir) -> str needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, std.sys.IoError } {
     let path = dir.join("host.sqlite3")?
     obr_exec(path.clone(), OBR_SCHEMA)?
@@ -280,7 +286,7 @@ priv fn obr_target(mission: str, attempt: str) -> WorkspaceRecoveryTarget {
 
 priv fn obr_claim(
     path: str, request: str, mission: str, attempt: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let items: Vec<WorkspaceRecoveryTarget> = []
     items.push(obr_target(mission, attempt))
     obr_params(

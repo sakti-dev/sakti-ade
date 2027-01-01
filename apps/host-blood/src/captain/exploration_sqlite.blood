@@ -41,11 +41,11 @@ priv fn exploration_schema_present(tx: sql.Tx) -> bool needs { sql.Db } fails { 
 /// Read the durable Exploration record and its accepted scope from one
 /// committed read transaction. Unknown IDs answer None; engine or schema
 /// failures map to [[StoreError.Unavailable]].
-pub fn read_exploration(path: str, exploration_id: str) -> Option<Exploration> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+pub fn read_exploration(path: str, exploration_id: str) -> Option<Exploration> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     try { exploration_read_io(path, exploration_id)? } catch { _ => fail .Unavailable }
 }
 
-priv fn exploration_read_io(path: str, exploration_id: str) -> Option<Exploration> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn exploration_read_io(path: str, exploration_id: str) -> Option<Exploration> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     let exists = match (try std.sys.Fs.exists(path)) {
         .Ok(value) => value,
         .Err(_) => fail .Unavailable,
@@ -89,7 +89,7 @@ priv fn exploration_read_io(path: str, exploration_id: str) -> Option<Exploratio
 /// scope accepts the first pin; repeating the same commit replays, while a
 /// different commit or a Project outside the scope is rejected. Both the
 /// accepted scope mirror and the Exploration row change in one transaction.
-pub fn pin_exploration_project(path: str, request_id: str, project_id: str, commit: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+pub fn pin_exploration_project(path: str, request_id: str, project_id: str, commit: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     try {
         exploration_pin_io(path, request_id, project_id, commit)?
     } catch {
@@ -99,7 +99,7 @@ pub fn pin_exploration_project(path: str, request_id: str, project_id: str, comm
     }
 }
 
-priv fn exploration_pin_io(path: str, request_id: str, project_id: str, commit: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn exploration_pin_io(path: str, request_id: str, project_id: str, commit: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     let exists = match (try std.sys.Fs.exists(path)) {
         .Ok(value) => value,
         .Err(_) => fail .Unavailable,

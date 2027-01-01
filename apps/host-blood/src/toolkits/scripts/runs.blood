@@ -158,11 +158,11 @@ priv fn runs_sql_text(code: Option<i32>) -> sql.Val {
     }
 }
 
-priv fn runs_require_schema(path: str) needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+priv fn runs_require_schema(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ScriptError } {
     if runs_schema_count(path)? != 2 { fail .StoreUnavailable }
 }
 
-priv fn runs_schema_count(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+priv fn runs_schema_count(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ScriptError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let count = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -177,7 +177,7 @@ priv fn runs_schema_count(path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } 
 }
 
 /// Hold one lease for `(scope_key, script_id)` until the request finishes.
-priv fn runs_acquire(path: str, scope_key: str, script_id: str, operation: str) needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+priv fn runs_acquire(path: str, scope_key: str, script_id: str, operation: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ScriptError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let res = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -203,7 +203,7 @@ priv fn runs_acquire(path: str, scope_key: str, script_id: str, operation: str) 
     res
 }
 
-priv fn runs_release(path: str, scope_key: str, script_id: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn runs_release(path: str, scope_key: str, script_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return }
     let _ = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -249,7 +249,7 @@ priv fn runs_reserve_id(path: str, scope_key: str, script_id: str) -> str needs 
     }
 }
 
-priv fn runs_read_row(path: str, scope_key: str, script_id: str) -> Option<RunRow> needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+priv fn runs_read_row(path: str, scope_key: str, script_id: str) -> Option<RunRow> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ScriptError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let stored = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -267,7 +267,7 @@ priv fn runs_read_row(path: str, scope_key: str, script_id: str) -> Option<RunRo
     .Some(runs_from_stored(row)?)
 }
 
-priv fn runs_rows_for_scope(path: str, scope_key: str) -> Vec<RunRow> needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+priv fn runs_rows_for_scope(path: str, scope_key: str) -> Vec<RunRow> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ScriptError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let rows = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -285,7 +285,7 @@ priv fn runs_rows_for_scope(path: str, scope_key: str) -> Vec<RunRow> needs { st
     stored
 }
 
-priv fn runs_write_update(path: str, scope_key: str, row: RunRow) -> RunRow needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+priv fn runs_write_update(path: str, scope_key: str, row: RunRow) -> RunRow needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ScriptError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let state = runs_state_label(row.state)
     let exit_value = runs_sql_text(row.exit_code)
@@ -309,7 +309,7 @@ priv fn runs_write_update(path: str, scope_key: str, row: RunRow) -> RunRow need
     row.clone()
 }
 
-priv fn runs_write_latest(path: str, scope_key: str, row: RunRow) -> RunRow needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+priv fn runs_write_latest(path: str, scope_key: str, row: RunRow) -> RunRow needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ScriptError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let state = runs_state_label(row.state)
     let exit_value = runs_sql_text(row.exit_code)
@@ -385,7 +385,7 @@ priv fn runs_cleanup_row(row: RunRow) -> RunRow {
     }
 }
 
-priv fn runs_poll_row(path: str, scope_key: str, row: RunRow) -> RunRow needs { ScriptProcess, std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+priv fn runs_poll_row(path: str, scope_key: str, row: RunRow) -> RunRow needs { ScriptProcess, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ScriptError } {
     if row.state != .Running {
         return row.clone()
     }
@@ -403,7 +403,7 @@ priv fn runs_poll_row(path: str, scope_key: str, row: RunRow) -> RunRow needs { 
 
 /// Stop one live process and persist its terminal snapshot before returning.
 /// Cleanup failure is surfaced after its state and output are durable.
-priv fn runs_stop_row(path: str, scope_key: str, row: RunRow) -> RunRow needs { ScriptProcess, std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+priv fn runs_stop_row(path: str, scope_key: str, row: RunRow) -> RunRow needs { ScriptProcess, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ScriptError } {
     if row.state == .CleanupFailed {
         fail .CleanupFailed
     }
@@ -455,7 +455,7 @@ priv fn runs_launch(path: str, scope_key: str, command: RunnableScript) -> RunRo
 
 // --- Public operations ------------------------------------------------------
 
-priv fn runs_list(path: str, scope_key: str) -> Vec<ScriptRun> needs { ScriptProcess, std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+priv fn runs_list(path: str, scope_key: str) -> Vec<ScriptRun> needs { ScriptProcess, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ScriptError } {
     runs_require_schema(path)?
     let stored = runs_rows_for_scope(path, scope_key.clone())?
     let result: Vec<ScriptRun> = []
@@ -530,7 +530,7 @@ priv fn runs_apply_locked(path: str, scope_key: str, action: Action, command: Ru
     }
 }
 
-priv fn runs_recover(path: str) needs { std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+priv fn runs_recover(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ScriptError } {
     let count = runs_schema_count(path)?
     if count == 0 { return }
     if count != 2 { fail .StoreUnavailable }
@@ -551,6 +551,7 @@ priv fn runs_recover(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Scri
 /// process has stopped, so the turn can no longer enqueue script actions.
 pub fn close_attempt_scripts(path: str, binding: host_blood.toolkits.codemode.ToolkitBinding) needs {
     ScriptProcess, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { ScriptError } {
     let .Some(generation) = binding.generation else { fail .InvalidRequest }
     if binding.role != .Worker || binding.project_ids.len() != 1 { fail .InvalidRequest }
@@ -559,13 +560,14 @@ pub fn close_attempt_scripts(path: str, binding: host_blood.toolkits.codemode.To
 
 pub fn close_worker_scripts(
     path: str, run: host_blood.contracts.PermissionRun,
-) needs { ScriptProcess, std.sys.Fs, std.sys.Clock } fails { ScriptError } {
+) needs { ScriptProcess, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ScriptError } {
     close_script_scope(path, attempt_scope_key(run.mission_id, run.attempt_id, run.generation, run.project_id))?
 }
 
 /// Stop runs for one exact owner after its provider has stopped dispatching.
 pub fn close_script_scope(path: str, scope: str) needs {
     ScriptProcess, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { ScriptError } {
     let count = runs_schema_count(path)?
     if count == 0 { return }
@@ -585,6 +587,7 @@ pub fn close_script_scope(path: str, scope: str) needs {
 
 priv fn runs_close_row(path: str, scope: str, row: RunRow) needs {
     ScriptProcess, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { ScriptError } {
     runs_acquire(path, scope, row.script_id, "stop")?
     defer runs_release(path, scope, row.script_id)
@@ -614,7 +617,7 @@ priv fn running_scripts_for_attempt(
     path: str,
     mission_id: str,
     attempt_id: str,
-) -> Vec<RunningAttemptRow> needs { std.sys.Fs, std.sys.Clock } {
+) -> Vec<RunningAttemptRow> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) {
         return []
     }
@@ -653,7 +656,7 @@ priv fn update_restarted_run_row(
     script_id: str,
     new_run_id: str,
     started: bool,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let _: Option<()> = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             if started {

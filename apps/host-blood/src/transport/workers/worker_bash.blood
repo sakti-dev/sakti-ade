@@ -44,7 +44,7 @@ priv fn bash_approval_command(prepared: PreparedWorkerBash) -> str {
 priv layer WorkerBashDispatcher(script_id: str, deadline: host_blood.toolkits.codemode.Deadline): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.ToolkitAuthority,
     host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.BashOutputStore,
-    host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+    host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         if call.name != "bash" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }
@@ -81,7 +81,7 @@ priv layer WorkerLayeredBashDispatcher(
     }
 }
 
-priv fn read_layered_session_head(store_root: str, session_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn read_layered_session_head(store_root: str, session_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let runtime = host_blood.projects.layer_runtime_for_root(store_root)
     let head: Option<Option<str>> = try {
         provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
@@ -470,6 +470,7 @@ priv fn worker_bash_execute(
 ) -> WorkerBashReply needs {
     host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.BashOutputStore,
     host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } fails { host_blood.toolkits.workspace.BashError } {
     let scope = prepared.command.scope.clone()
     let recheck_run = run.clone()
@@ -492,7 +493,7 @@ priv fn worker_bash(
 ) -> WorkerBashReply needs {
     host_blood.toolkits.codemode.ToolkitAuthority, host_blood.toolkits.workspace.Access,
     host_blood.toolkits.codemode.BashOutputStore, host_blood.toolkits.codemode.Cancellation,
-    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+    std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
 } fails { host_blood.toolkits.workspace.BashError } {
     let input = worker_bash_parse(call.args_json)?
     let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(scope) catch { _ => fail .Forbidden }
@@ -516,6 +517,7 @@ priv fn worker_bash_command(
 ) -> WorkerBashReply needs {
     host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.BashOutputStore,
     host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } fails { host_blood.toolkits.workspace.BashError } {
     let authorization = authorization.clone()
     let filter = filter.clone()

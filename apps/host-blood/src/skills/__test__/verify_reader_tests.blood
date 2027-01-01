@@ -64,13 +64,13 @@ ${SKILL_REGISTRY_SQLITE_SCHEMA}
 ${SKILL_INSTALL_SQLITE_SCHEMA}
 """
 
-priv fn vr_test_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn vr_test_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(VR_TEST_SCHEMA)?
     }
 }
 
-priv fn vr_test_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn vr_test_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
@@ -91,7 +91,7 @@ priv fn vr_test_skill(dir: str, name: str, description: str, body: str, notes: s
 }
 
 test "Verify catalog keeps enabled managed and local skills, first name wins, and refusals stay in domain errors" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("verify-skill")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -199,7 +199,7 @@ test "Verify catalog keeps enabled managed and local skills, first name wins, an
 }
 
 test "Verify catalog includes enabled Registry skills with pinned supporting files" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("verify-skill-registry")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -247,7 +247,7 @@ priv fn vr_test_sha256_hex(text: str) -> str {
 }
 
 test "Verify reads legacy managed rows and SHA-256 local enablement without Registry tables" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("verify-skill-legacy")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = dir.path()

@@ -385,6 +385,7 @@ priv fn dispatch_mission_spec_refs(req: http.Request) -> http.Response needs {
 
 priv fn dispatch_mission_worker_chat(req: http.Request) -> http.Response needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let reply = worker_chat_route(http_method_name(req.method()), http_raw_path(req), iroh_envelope_from_http(req))
         ?? iroh_error(404u16, "unknown_request")

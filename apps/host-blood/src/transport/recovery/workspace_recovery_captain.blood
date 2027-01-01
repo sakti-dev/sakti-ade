@@ -43,6 +43,7 @@ pub service CaptainRecoveryAuthority {
 pub layer CaptainRecoveryAuthority.Local: CaptainRecoveryAuthority needs {
     host_blood.agents.Selections, host_blood.agents.providers.pi.PiIdentityResolver,
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc,
+    std.sys.Random,
 } {
     fn selection_available(
         _path: str, selection_json: str,
@@ -220,6 +221,7 @@ pub fn list_captain_workspace_recovery(
     path: str,
 ) -> Vec<str> needs {
     std.sys.Fs, std.sys.Clock, CaptainRecoveryAuthority,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { return [] }
     try {
@@ -447,7 +449,7 @@ priv fn cpt_dotgit_stamp(root_path: str) -> Option<(u64, u64, Option<str>)> need
 
 priv fn cpt_build_registry(
     path: str, logical_id: str,
-) -> Option<(str, Vec<str>)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+) -> Option<(str, Vec<str>)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Random } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { return .None }
     match try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -542,7 +544,7 @@ priv fn cpt_git_text(
 
 priv fn cpt_inputs_current(
     path: str, logical_id: str,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, std.sys.Random } {
     let (revision, ids) = cpt_build_registry(path.clone(), logical_id.clone()) ?? return false
     if !(std.sys.Fs.exists(path.clone()) ?? false) { return false }
     match try {

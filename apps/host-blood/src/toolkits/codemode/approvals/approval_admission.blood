@@ -47,6 +47,7 @@ pub service ApprovalDecisionWait {
 /// this layer or supply an Iroh-notified implementation with the same shape.
 pub layer ApprovalDecisionWait.Sqlite(path: str, poll_ms: u64): ApprovalDecisionWait needs {
     std.sys.Fs, std.sys.Clock, Cancellation, ApprovalAuthority,
+    std.sys.Random,
 } {
     fn await_decision(approval_id: str, scope: host_blood.contracts.RunScope, generation: u64, timeout_ms: u64) -> bool fails { ApprovalError } {
         let start = std.sys.Clock.now()

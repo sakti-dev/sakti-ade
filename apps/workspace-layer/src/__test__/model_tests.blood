@@ -326,7 +326,7 @@ test "workspace_layer state machine model check holds under randomized tape oper
 
 test "workspace_layer sqlite store matches reference model across randomized traces" (seed: u64) {
     let rng: u64 = if seed == 0u64 { 0x123456789abcdef0u64 } else { seed }
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
         provide { sql.sqlite.Memory } {
             migrate_schema()?
             insert_base(WorkspaceBase {

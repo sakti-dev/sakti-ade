@@ -16,13 +16,13 @@ CREATE TABLE codemode_overflow_artifacts (
 ) STRICT;
 """
 
-priv fn art_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn art_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }
 }
 
-priv fn art_exec_params(path: str, query: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn art_exec_params(path: str, query: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(query, params)?
     }
@@ -37,6 +37,7 @@ priv struct ArtFixture {
 priv fn art_fixture(base: str, directory_mode: u32) -> ArtFixture needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(base, "data")
     std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
@@ -51,6 +52,7 @@ priv fn art_fixture(base: str, directory_mode: u32) -> ArtFixture needs {
 priv fn art_receipt(fixture: ArtFixture, id: str, relative_path: str, total: i64) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     art_exec_params(
         fixture.database.clone(),
@@ -70,12 +72,13 @@ priv fn art_write(fixture: ArtFixture, name: str, content: str) needs { std.sys.
 
 priv fn art_read(fixture: ArtFixture, id: str, offset: u64, limit: u64) -> Result<Option<CodemodeOverflowSlice>, ArtifactReadError> needs {
     std.sys.Fs, std.os.Libc, std.sys.Clock,
+    std.sys.Random,
 } {
     try read_overflow(fixture.root.clone(), id.clone(), offset, limit)
 }
 
 test "artifact read returns a durable slice after reopen and refuses missing or malformed IDs" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifacts-read")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = art_fixture(temp.path(), 0o700)?
@@ -119,7 +122,7 @@ test "artifact read returns a durable slice after reopen and refuses missing or 
 }
 
 test "artifact read bounds a large slice and refuses malformed stored paths, links, ownership and size" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifacts-refuse")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = art_fixture(temp.path(), 0o700)?
@@ -179,7 +182,7 @@ test "artifact read bounds a large slice and refuses malformed stored paths, lin
 }
 
 test "artifact read refuses a non-private artifact directory" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifacts-mode")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = art_fixture(temp.path(), 0o755)?

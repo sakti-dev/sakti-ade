@@ -54,7 +54,7 @@ priv struct JournalEnvelope {
 /// its operation receipt, and its activity envelope. Reads use one transaction
 /// for a consistent gate/transcript snapshot. The adapter never creates or
 /// migrates schema: the Host migration prepares the database first.
-pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random } {
     fn start(mission_id: str, request_id: str, turn_id: str, text: str, selection_json: str, revision_at_submit: u64, ts_ms: u64) -> AcceptOutcome fails { StoreError } {
         try {
             store_start(db_path, mission_id, request_id, StartStrings { turn_id: turn_id.clone(), text: text.clone(), selection_json: selection_json.clone() }, revision_at_submit, ts_ms)?
@@ -193,7 +193,7 @@ priv struct AppendDelta {
     pub delta: str,
 }
 
-priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartStrings, revision_at_submit: u64, ts_ms: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartStrings, revision_at_submit: u64, ts_ms: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     let turn_id = strings.turn_id
     let text = strings.text
     let selection_json = strings.selection_json
@@ -447,7 +447,7 @@ priv fn leader_attempt_sync_terminal(
     )?
 }
 
-priv fn store_claim(path: str, mission_id: str, turn_id: str) -> TurnRecord needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_claim(path: str, mission_id: str, turn_id: str) -> TurnRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx_write(|mut tx: sql.Tx| -> TurnRecord {
@@ -475,6 +475,7 @@ priv fn store_claim(path: str, mission_id: str, turn_id: str) -> TurnRecord need
 
 priv fn store_append(path: str, mission_id: str, turn_id: str, append: AppendDelta, ts_ms: u64) needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, StoreError } {
     let delta = append.delta
     store_require_existing(path)?
@@ -508,6 +509,7 @@ priv fn store_append(path: str, mission_id: str, turn_id: str, append: AppendDel
 
 priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Terminal, ts_ms: u64) -> TurnRecord needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+    std.sys.Random,
 } fails { sql.Error, StoreError } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -571,7 +573,7 @@ priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Termina
     }
 }
 
-priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx_write(|mut tx: sql.Tx| -> u64 {
@@ -622,7 +624,7 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.
 
 // --- Reads ------------------------------------------------------------------
 
-priv fn store_turn(path: str, mission_id: str, turn_id: str) -> TurnRecord needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_turn(path: str, mission_id: str, turn_id: str) -> TurnRecord needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> TurnRecord {
@@ -632,7 +634,7 @@ priv fn store_turn(path: str, mission_id: str, turn_id: str) -> TurnRecord needs
     }
 }
 
-priv fn store_conversation(path: str, mission_id: str) -> ConversationView needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_conversation(path: str, mission_id: str) -> ConversationView needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> ConversationView {
@@ -699,7 +701,7 @@ priv fn store_conversation(path: str, mission_id: str) -> ConversationView needs
 
 // --- Proposal staging, review, confirmation ---------------------------------
 
-priv fn store_propose(path: str, mission_id: str, turn_id: str, proposal: Proposal, _ts_ms: u64) -> Review needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_propose(path: str, mission_id: str, turn_id: str, proposal: Proposal, _ts_ms: u64) -> Review needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx_write(|mut tx: sql.Tx| -> Review {
@@ -748,7 +750,7 @@ priv fn store_propose(path: str, mission_id: str, turn_id: str, proposal: Propos
     }
 }
 
-priv fn store_review(path: str, mission_id: str) -> Option<Review> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_review(path: str, mission_id: str) -> Option<Review> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<Review> {
@@ -763,7 +765,7 @@ priv fn store_review(path: str, mission_id: str) -> Option<Review> needs { std.s
     }
 }
 
-priv fn store_confirm(path: str, mission_id: str, request_id: str, revision: u64, _ts_ms: u64) -> Review needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_confirm(path: str, mission_id: str, request_id: str, revision: u64, _ts_ms: u64) -> Review needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     if !valid_uuid(request_id) || revision == 0 {
         fail StoreError.InvalidRequest
     }
@@ -1026,7 +1028,7 @@ priv fn read_review(tx: sql.Tx, mission_id: str, gate: Gate) -> Option<Review> n
 
 // --- Activity ---------------------------------------------------------------
 
-priv fn store_activity(path: str, mission_id: str, before: Option<u64>, limit: u64) -> ActivityPage needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_activity(path: str, mission_id: str, before: Option<u64>, limit: u64) -> ActivityPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> ActivityPage {
@@ -1330,7 +1332,7 @@ pub struct QueuedJob {
     pub selection: host_blood.contracts.Selection,
 }
 
-pub fn next_job(path: str) -> Option<QueuedJob> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+pub fn next_job(path: str) -> Option<QueuedJob> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail StoreError.Unavailable }
     let rows = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -1342,7 +1344,7 @@ pub fn next_job(path: str) -> Option<QueuedJob> needs { std.sys.Fs, std.sys.Cloc
     .Some(QueuedJob { mission_id: text_cell(rows, 0, 0)?, turn_id: text_cell(rows, 0, 1)?, selection })
 }
 
-pub fn poll_activity(path: str, mission_id: str, cursor: u64) -> host_blood.conversations.PollResult needs { std.sys.Fs, std.sys.Clock } {
+pub fn poll_activity(path: str, mission_id: str, cursor: u64) -> host_blood.conversations.PollResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .Unavailable }
     let outcome = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

@@ -232,20 +232,20 @@ priv fn art_text(path: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.read_text(path) catch { _ => "".clone() }
 }
 
-priv fn art_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn art_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn art_text_cell(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn art_text_cell(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
 }
 
-priv fn art_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn art_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
@@ -264,6 +264,7 @@ priv struct ArtWorkerFixture {
 
 priv fn art_worker_assignment(path: str) -> Option<host_blood.missions.recovery.WorkerAssessmentAssignment> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let out = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -279,6 +280,7 @@ priv fn art_worker_assignment(path: str) -> Option<host_blood.missions.recovery.
 
 priv fn art_worker_fixture(dir: str) -> ArtWorkerFixture needs {
     std.sys.Fs, std.os.Libc, std.sys.Clock,
+    std.sys.Random,
 } fails { std.sys.IoError, sql.Error } {
     let helper = art_install_helper(
         dir.clone(), "art-worker-helper".clone(),
@@ -514,6 +516,7 @@ priv struct ArtMergeFixture {
 
 priv fn art_merge_fixture(dir: str) -> ArtMergeFixture needs {
     std.sys.Fs, std.os.Libc, std.sys.Clock,
+    std.sys.Random,
 } fails { std.sys.IoError, sql.Error } {
     let helper = art_install_helper(
         dir.clone(), "art-merge-helper".clone(),

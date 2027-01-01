@@ -4,7 +4,7 @@ priv const WF_PROJECT_A: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 priv const WF_PROJECT_B: str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 priv const WF_SKILL: str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 
-priv fn wf_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wf_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script("CREATE TABLE blood_skill_registry (skill_id TEXT PRIMARY KEY NOT NULL CHECK(length(skill_id) = 36), revision INTEGER NOT NULL CHECK(revision >= 1), enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1))) STRICT; CREATE TABLE blood_skill_versions (skill_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision >= 1), name TEXT NOT NULL CHECK(length(name) > 0 AND length(CAST(name AS BLOB)) <= 128), description TEXT NOT NULL CHECK(length(CAST(description AS BLOB)) <= 1024), markdown TEXT NOT NULL CHECK(length(CAST(markdown AS BLOB)) <= 32768), roles_json TEXT NOT NULL CHECK(json_valid(roles_json)), project_ids_json TEXT NOT NULL CHECK(json_valid(project_ids_json)), PRIMARY KEY(skill_id, revision), FOREIGN KEY(skill_id) REFERENCES blood_skill_registry(skill_id)) STRICT;")?
         sql.exec_script(SKILL_WORKFLOW_SQLITE_SCHEMA)?
@@ -21,7 +21,7 @@ priv fn wf_seed_skill(
     name: str,
     markdown: str,
     enabled: bool,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO blood_skill_registry(skill_id,revision,enabled) VALUES(?,?,?)
@@ -73,7 +73,7 @@ priv fn wf_code(error: SkillError) -> str {
 }
 
 test "workflow: two Projects keep independent role grants for one skill" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-workflow-projects")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -123,7 +123,7 @@ test "workflow: two Projects keep independent role grants for one skill" {
 }
 
 test "workflow: unapproved or stale revisions fail explicitly" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-workflow-stale")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -177,7 +177,7 @@ test "workflow: unapproved or stale revisions fail explicitly" {
 }
 
 test "workflow: Rust document approval adopts stable IDs and keeps the document" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-workflow-legacy")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -214,7 +214,7 @@ priv fn wf_seed_file(
     revision: u64,
     file_path: str,
     content: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT OR REPLACE INTO blood_skill_files(skill_id,revision,path,content)
@@ -235,7 +235,7 @@ priv fn wf_seed_scope(
     revision: u64,
     roles_json: str,
     project_ids_json: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "UPDATE blood_skill_versions SET roles_json=?, project_ids_json=?
@@ -259,7 +259,7 @@ priv layer WfAuthority(binding: host_blood.toolkits.codemode.ToolkitBinding): ho
 }
 
 test "workflow: frozen skill files follow Project pins across updates and restart" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-workflow-files")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -430,7 +430,7 @@ test "workflow: frozen skill files follow Project pins across updates and restar
 }
 
 test "role glue: pinned names keep frozen files while unrelated discovery uses the head" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-workflow-role")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -485,7 +485,7 @@ test "role glue: pinned names keep frozen files while unrelated discovery uses t
 }
 
 test "workflow: worker read_skill by ID keeps the frozen SKILL.md and supporting file" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-workflow-worker")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -528,7 +528,7 @@ test "workflow: worker read_skill by ID keeps the frozen SKILL.md and supporting
 }
 
 test "role glue: approved pinned role skill stays readable when globally disabled" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-workflow-disabled")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

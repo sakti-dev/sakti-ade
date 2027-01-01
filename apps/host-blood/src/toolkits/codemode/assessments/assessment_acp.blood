@@ -124,6 +124,7 @@ priv layer AssessmentAcpObserver(
     host_blood.toolkits.codemode.Cancellation,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn check_continue(
         _request_id: str, checkpoint: str,
@@ -197,6 +198,7 @@ pub fn run_assessment_provider(request: AssessmentRunRequest) -> AssessmentAcpOu
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
     host_blood.toolkits.codemode.Cancellation,
+    std.sys.Random,
 } {
     let binding = request.reservation.binding.clone()
     if !assessment_binding_valid(binding.clone()) { return .NotStarted }

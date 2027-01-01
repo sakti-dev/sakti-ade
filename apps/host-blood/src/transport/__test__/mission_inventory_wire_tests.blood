@@ -265,19 +265,19 @@ priv fn mi_project() -> MiProject {
     }
 }
 
-priv fn mi_create(path: str, schema: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mi_create(path: str, schema: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(schema)?
     }
 }
 
-priv fn mi_exec(path: str, statement: str, args: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mi_exec(path: str, statement: str, args: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(statement, args)?
     }
 }
 
-priv fn mi_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mi_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     mi_exec(
         path,
         "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
@@ -290,7 +290,7 @@ priv fn mi_seed_project(path: str, project_id: str, name: str) needs { std.sys.F
     )?
 }
 
-priv fn mi_seed_rust_proposal(path: str, proposal_id: str, origin: str, title: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mi_seed_rust_proposal(path: str, proposal_id: str, origin: str, title: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let draft = MiProposalDraft {
         proposal_id: proposal_id.clone(),
         origin_request_id: origin.clone(),
@@ -317,7 +317,7 @@ priv fn mi_seed_rust_proposal(path: str, proposal_id: str, origin: str, title: s
     )?
 }
 
-priv fn mi_seed_blood_proposal(path: str, proposal_id: str, origin: str, title: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mi_seed_blood_proposal(path: str, proposal_id: str, origin: str, title: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let draft = MiBloodDraft {
         request_id: MI_ORIGIN_B,
         plan_request_id: origin.clone(),
@@ -349,7 +349,7 @@ priv fn mi_seed_delivery(
     gate_revision: Option<u64>,
     build_id: Option<str>,
     lifecycle_phase: Option<str>,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let brief = mi_brief(title)
     let brief_json = if brief_kind == 0 {
         std.json.encode(brief)
@@ -432,7 +432,7 @@ priv fn mi_seed_delivery(
     )?
 }
 
-priv fn mi_seed_onboarding(path: str, mission_id: str, project_id: str, state: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mi_seed_onboarding(path: str, mission_id: str, project_id: str, state: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     mi_exec(
         path,
         "INSERT INTO onboarding_missions(mission_id,project_id) VALUES(?,?)",
@@ -449,13 +449,13 @@ priv fn mi_seed_onboarding(path: str, mission_id: str, project_id: str, state: s
 }
 
 priv fn mi_call(method: str, path: str) -> Option<str> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random,
 } {
     mission_inventory_read(method, path)
 }
 
 test "proposal inventory paginates Rust and Blood layouts and validates cursor scope" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("mission-inventory-proposals")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -525,7 +525,7 @@ test "proposal inventory paginates Rust and Blood layouts and validates cursor s
 }
 
 test "mission inventory mixes Delivery and Onboarding and projects the board" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("mission-inventory-missions")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -604,7 +604,7 @@ test "mission inventory mixes Delivery and Onboarding and projects the board" {
 }
 
 test "mission and proposal inventory handle empty stores, missing tables, and missing databases" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("mission-inventory-empty")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("empty.sqlite3")?

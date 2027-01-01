@@ -159,7 +159,7 @@ priv layer CptAuthority(
     }
 }
 
-priv fn cpt_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cpt_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
@@ -167,19 +167,19 @@ priv fn cpt_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } 
 
 priv fn cpt_params(
     path: str, statement: str, params: [sql.Val],
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn cpt_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cpt_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
 }
 
-priv fn cpt_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cpt_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(statement, [])?
     }
@@ -188,6 +188,7 @@ priv fn cpt_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Cl
 
 priv fn cpt_fixture(dir: std.test.TempDir) -> str needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, std.sys.IoError } {
     let path = dir.join("host.sqlite3")?
     cpt_exec(path.clone(), CPT_SCHEMA)?
@@ -214,7 +215,7 @@ priv fn cpt_target(mission: str, attempt: str) -> WorkspaceRecoveryTarget {
     }
 }
 
-priv fn cpt_claim(path: str, request: str, target: WorkspaceRecoveryTarget) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cpt_claim(path: str, request: str, target: WorkspaceRecoveryTarget) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let items: Vec<WorkspaceRecoveryTarget> = [target.clone()]
     let targets = std.json.encode(items)
     cpt_params(

@@ -182,7 +182,7 @@ pub fn merge_assessment_pins(
     root: str,
     operation_id: str,
     parked: bool,
-) -> bool needs { std.sys.Fs, std.sys.Clock, MergeAssessmentEvidence } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, MergeAssessmentEvidence, std.sys.Random } {
     if ma_graph_operation_path(path.clone(), operation_id.clone()) {
         return ma_graph_merge_pins(path, root, operation_id, parked)
     }
@@ -206,7 +206,7 @@ priv fn ma_pin_snapshot(
     path: str,
     operation_id: str,
     parked: bool,
-) -> Option<MergePinSnapshot> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<MergePinSnapshot> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -525,7 +525,7 @@ priv fn ma_parked_mode(
 
 // --- Graph delivery Merge repair authority --------------------------------
 
-pub fn ma_graph_operation_path(path: str, operation_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn ma_graph_operation_path(path: str, operation_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -1336,7 +1336,7 @@ priv fn ma_graph_merge_pins(
     root: str,
     operation_id: str,
     parked: bool,
-) -> bool needs { std.sys.Fs, std.sys.Clock, MergeAssessmentEvidence } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, MergeAssessmentEvidence, std.sys.Random } {
     let _ = root
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     let snapshot = try {

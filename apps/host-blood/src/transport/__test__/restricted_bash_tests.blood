@@ -71,11 +71,11 @@ priv layer RbNoTools: host_blood.toolkits.codemode.ToolDispatcher {
     }
 }
 
-priv fn rb_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rb_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     rb_seed_mode(path, "ask_for_approval")?
 }
 
-priv fn rb_seed_mode(path: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rb_seed_mode(path: str, mode: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
     let _ = sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
@@ -135,7 +135,7 @@ priv fn rb_seed_mode(path: str, mode: str) needs { std.sys.Fs, std.sys.Clock } f
     }
 }
 
-priv fn rb_set_generation(path: str, generation: u64) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rb_set_generation(path: str, generation: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(
         "UPDATE blood_multi_worker_control SET generation=? WHERE attempt_id=?",

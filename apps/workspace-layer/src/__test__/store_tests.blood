@@ -1,7 +1,7 @@
 namespace workspace_layer
 
 test "layer store records stack, supports undo, redo children, and fork" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
         provide { sql.sqlite.Memory } {
             migrate_schema()?
             insert_base(WorkspaceBase {

@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS blood_skill_operations (
 /// revision and persist exact replay receipts in one immediate transaction.
 /// Legacy Rust `managed_skills` rows remain untouched and appear in `list` as
 /// read-only metadata at revision zero.
-pub layer Registry.Sqlite(path: str): Registry needs { std.sys.Fs, std.sys.Clock } {
+pub layer Registry.Sqlite(path: str): Registry needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn list() -> Vec<SkillItem> fails { SkillError } {
         registry_list(path)?
     }
@@ -331,7 +331,7 @@ priv fn registry_require_exists(path: str) needs { std.sys.Fs } fails { SkillErr
     }
 }
 
-priv fn registry_views(path: str) -> Vec<ManagedSkillView> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+priv fn registry_views(path: str) -> Vec<ManagedSkillView> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     registry_require_exists(path)?
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -349,7 +349,7 @@ priv fn registry_views(path: str) -> Vec<ManagedSkillView> needs { std.sys.Fs, s
     }
 }
 
-priv fn registry_list(path: str) -> Vec<SkillItem> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+priv fn registry_list(path: str) -> Vec<SkillItem> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     let views = registry_views(path)?
     let items: Vec<SkillItem> = []
     for view in views.view_of() {
@@ -358,7 +358,7 @@ priv fn registry_list(path: str) -> Vec<SkillItem> needs { std.sys.Fs, std.sys.C
     items
 }
 
-priv fn registry_list_managed(path: str) -> Vec<ManagedSkillView> needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+priv fn registry_list_managed(path: str) -> Vec<ManagedSkillView> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     let views = registry_views(path)?
     views.sort_by { left, right => registry_view_order(left, right) }
     views
@@ -468,7 +468,7 @@ priv fn registry_list_views_db() -> Vec<ManagedSkillView> needs { sql.Db } fails
     items
 }
 
-priv fn registry_publish(path: str, request: PublishSkill) -> SkillItem needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+priv fn registry_publish(path: str, request: PublishSkill) -> SkillItem needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     let .Some(request_id) = registry_uuid(request.request_id) else { fail .InvalidRequest }
     let payload = registry_publish_payload(request)
     registry_require_exists(path)?
@@ -550,7 +550,7 @@ priv fn registry_publish(path: str, request: PublishSkill) -> SkillItem needs { 
     saved
 }
 
-priv fn registry_set_enabled(path: str, request: SetSkillEnabled) -> SkillItem needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+priv fn registry_set_enabled(path: str, request: SetSkillEnabled) -> SkillItem needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     let .Some(request_id) = registry_uuid(request.request_id) else { fail .InvalidRequest }
     let payload = registry_enabled_payload(request)
     registry_require_exists(path)?
@@ -599,7 +599,7 @@ priv fn registry_set_enabled(path: str, request: SetSkillEnabled) -> SkillItem n
 /// Canonical enablement path without a caller revision or request receipt.
 /// The current head is read and updated inside one immediate transaction so
 /// concurrent publishes cannot make the write land on a stale revision.
-priv fn registry_set_enabled_current(path: str, skill_id: str, enabled: bool) -> ManagedSkillView needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+priv fn registry_set_enabled_current(path: str, skill_id: str, enabled: bool) -> ManagedSkillView needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     let .Some(canonical_id) = registry_uuid(skill_id) else { fail .InvalidRequest }
     registry_require_exists(path)?
     let saved = try {
@@ -630,7 +630,7 @@ priv fn registry_set_enabled_current(path: str, skill_id: str, enabled: bool) ->
     saved
 }
 
-priv fn registry_version(path: str, skill_id: str, revision: u64) -> SkillVersion needs { std.sys.Fs, std.sys.Clock } fails { SkillError } {
+priv fn registry_version(path: str, skill_id: str, revision: u64) -> SkillVersion needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SkillError } {
     let .Some(canonical_id) = registry_uuid(skill_id) else { fail .InvalidRequest }
     if revision < 1 || revision > 9223372036854775807 {
         fail .UnknownSkill

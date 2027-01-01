@@ -1192,7 +1192,7 @@ priv fn wc_transcript(
 // Read one Work Slice conversation page for an exact attempt.
 pub fn read_chat(
     path: str, mission: str, slice: str, attempt: Option<str>, page: ChatPage,
-) -> WorkerChat needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
+) -> WorkerChat needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ChatError } {
     if !wc_canonical(mission.clone()) || !host_blood.missions.workers.attempt_details.valid_slice_id(slice.clone()) {
         fail .Invalid
     }
@@ -1346,7 +1346,7 @@ priv fn wc_graph_chat(
 pub fn send_chat(
     path: str, mission: str, slice: str, attempt: str, request_id: str, text: str,
     selection: Option<host_blood.contracts.Selection>,
-) -> ChatSendResult needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
+) -> ChatSendResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ChatError } {
     if send_graph_chat(path, mission, slice, attempt, request_id, text, selection)? is .Some(result) {
         return result
     }
@@ -1477,7 +1477,7 @@ priv fn wc_db_error(error: sql.Error) -> ChatError {
 // Request closing the attempt's chat once.
 pub fn finish_chat(
     path: str, mission: str, slice: str, attempt: str, request_id: str,
-) -> ChatFinishResult needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
+) -> ChatFinishResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ChatError } {
     if finish_graph_chat(path, mission, slice, attempt, request_id)? is .Some(result) { return result }
     if !wc_canonical(mission.clone()) || !host_blood.missions.workers.attempt_details.valid_slice_id(slice.clone())
         || !wc_canonical(attempt.clone()) || !wc_canonical(request_id.clone())
@@ -1588,7 +1588,7 @@ priv fn wc_handoff_refs(
 // Read the frozen Worker assignment and specification handoff for one attempt.
 pub fn read_handoff(
     path: str, mission: str, slice: str, attempt: str,
-) -> HandoffReceipt needs { std.sys.Fs, std.sys.Clock } fails { ChatError } {
+) -> HandoffReceipt needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ChatError } {
     if !wc_canonical(mission.clone()) || !host_blood.missions.workers.attempt_details.valid_slice_id(slice.clone())
         || !wc_canonical(attempt.clone())
     {

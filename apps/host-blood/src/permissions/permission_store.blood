@@ -323,7 +323,7 @@ pub fn open_permission(
     run: host_blood.contracts.PermissionRun,
     permission_id: str,
     action: PermissionAction,
-) -> PermissionView needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+) -> PermissionView needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     let mode = mode_label(run.mode)
     if !valid_text(permission_id, ID_LIMIT)
         || !valid_text(run.mission_id, ID_LIMIT)
@@ -418,7 +418,7 @@ pub fn open_permission(
 }
 
 /// List safe views for one Mission attempt in creation order.
-pub fn list_permissions(db_path: str, mission_id: str, attempt_id: str) -> Vec<PermissionView> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+pub fn list_permissions(db_path: str, mission_id: str, attempt_id: str) -> Vec<PermissionView> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     if !valid_text(mission_id, ID_LIMIT) || !valid_text(attempt_id, ID_LIMIT) {
         fail host_blood.missions.delivery.Error.InvalidRequest
     }
@@ -469,7 +469,7 @@ priv fn history_path(raw: str) -> str {
 pub fn mission_permission_history(
     db_path: str,
     mission_id: str,
-) -> MissionPermissionHistory needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+) -> MissionPermissionHistory needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     if !valid_text(mission_id, ID_LIMIT) {
         fail host_blood.missions.delivery.Error.InvalidRequest
     }
@@ -523,7 +523,7 @@ pub fn answer_permission(
     attempt_id: str,
     permission_id: str,
     request: PermissionDecisionRequest,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     let decision = decision_label(request.decision)
     if !valid_text(mission_id, ID_LIMIT)
         || !valid_text(attempt_id, ID_LIMIT)
@@ -602,7 +602,7 @@ pub fn consume_permission(
     run: host_blood.contracts.PermissionRun,
     permission_id: str,
     action: PermissionAction,
-) -> PermissionStatus needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+) -> PermissionStatus needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     let mode = mode_label(run.mode)
     if !valid_text(permission_id, ID_LIMIT)
         || !valid_text(run.mission_id, ID_LIMIT)
@@ -677,7 +677,7 @@ pub fn consume_permission(
 }
 
 /// The production store functions exposed through the injectable gate.
-pub layer PermissionGate.Sqlite(db_path: str): PermissionGate needs { std.sys.Fs, std.sys.Clock } {
+pub layer PermissionGate.Sqlite(db_path: str): PermissionGate needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn live(run: host_blood.contracts.PermissionRun) -> bool fails { host_blood.missions.delivery.Error } {
         if !(std.sys.Fs.exists(db_path) ?? false) {
             fail host_blood.missions.delivery.Error.StoreUnavailable

@@ -14,6 +14,7 @@ pub layer host_blood.missions.delivery.Verifier.Host: host_blood.missions.delive
     host_blood.projects.onboarding.Review,
     host_blood.agents.Adapter,
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
+    std.sys.Random,
 } {
     fn prepare(tips: Vec<host_blood.missions.delivery.ProjectTip>) -> Vec<host_blood.missions.delivery.ProjectPin> fails { host_blood.missions.delivery.Error } {
         mv_prepare(tips)?
@@ -605,7 +606,7 @@ priv fn mv_review_turn(
     input: host_blood.missions.delivery.VerifyInput,
     diffs: Vec<host_blood.missions.work_slices.ResultDiff>,
     roots: Vec<str>,
-) -> host_blood.missions.verify.Verdict needs { host_blood.agents.Adapter, std.sys.Clock, std.sys.Fs } {
+) -> host_blood.missions.verify.Verdict needs { host_blood.agents.Adapter, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let request = host_blood.agents.RunRequest {
         request_id: input.graph.build_id.clone(),
         effective_selection: input.selection.clone() ?? host_blood.agents.managed_default(),
@@ -675,6 +676,7 @@ priv fn mv_review_turn_tools(
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
     std.sys.Clock, std.sys.Fs,
+    std.sys.Random,
 } {
     let project_ids: Vec<str> = []
     for pin in input.projects.view_of() {

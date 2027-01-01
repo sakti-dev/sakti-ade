@@ -2,6 +2,7 @@ namespace host_blood
 
 priv layer PlanSubagentAuthority(request_id: str, stamp: str, background_db: Option<str>): host_blood.toolkits.subagents.SubagentHost needs {
     host_blood.captain.Store, host_blood.agents.Adapter, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn parent_current(parent: host_blood.toolkits.subagents.Parent, parent_stamp: str) -> bool {
         parent.scope is .Plan && parent.conversation_id == "captain"
@@ -50,6 +51,7 @@ priv layer PlanCaptainTools(
     host_blood.agents.Adapter, host_blood.agents.AcpReply,
     std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
     std.sys.Env, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,

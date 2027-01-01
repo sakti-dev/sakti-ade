@@ -31,7 +31,7 @@ priv struct ApFixture {
     pub directory: str,
 }
 
-priv fn ap_fixture(base: str, directory_mode: u32) -> ApFixture needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+priv fn ap_fixture(base: str, directory_mode: u32) -> ApFixture needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(base, "data")
     std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
     let database = std.path.join(root.clone(), "host.sqlite3")
@@ -57,6 +57,7 @@ priv fn ap_stage_tx(
     fixture: ApFixture, id: str, content: [u8], ended_ms: u64,
 ) -> Result<OverflowArtifact, OverflowPublishError> needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     let result: Result<OverflowArtifact, OverflowPublishError> = try {
         let produced = provide { sql.sqlite.Open(fixture.database.clone(), host_blood.db.db_open_options()) } {
@@ -77,7 +78,7 @@ priv fn ap_stage_tx(
 
 priv fn ap_stage_rolled_back(
     fixture: ApFixture, id: str, content: [u8], ended_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Random } {
     let slot: std.sync.Mutex<Option<OverflowArtifact>> = std.sync.Mutex.new(.None)
     let _ = try {
         provide { sql.sqlite.Open(fixture.database.clone(), host_blood.db.db_open_options()) } {
@@ -100,6 +101,7 @@ priv fn ap_stage_rolled_back(
 
 priv fn ap_publish_committed(fixture: ApFixture, id: str, text: str, ended_ms: u64) needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     let content = std.bytes.of_str(text.clone())
     let artifact = match ap_stage_tx(fixture, id, content.view_of(), ended_ms) {
@@ -111,12 +113,13 @@ priv fn ap_publish_committed(fixture: ApFixture, id: str, text: str, ended_ms: u
 
 priv fn ap_read(fixture: ApFixture, id: str, offset: u64, limit: u64) -> Result<Option<CodemodeOverflowSlice>, ArtifactReadError> needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     try read_overflow(fixture.root.clone(), id.clone(), offset, limit)
 }
 
 test "overflow publish reopens the store and reads the same bytes through the reader" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifact-publish")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = ap_fixture(temp.path(), 0o700)?
@@ -150,7 +153,7 @@ test "overflow publish reopens the store and reads the same bytes through the re
 }
 
 test "overflow publish leaves no file after rollback and replays the committed ID once" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifact-rollback")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = ap_fixture(temp.path(), 0o700)?
@@ -174,7 +177,7 @@ test "overflow publish leaves no file after rollback and replays the committed I
 }
 
 test "overflow publish refuses receipt and file collisions without overwriting" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifact-collision")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = ap_fixture(temp.path(), 0o700)?
@@ -226,7 +229,7 @@ test "overflow publish refuses receipt and file collisions without overwriting" 
 }
 
 test "overflow publish refuses a linked or non-private artifact directory" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifact-private")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = ap_fixture(temp.path(), 0o700)?

@@ -25,7 +25,7 @@ CREATE INDEX IF NOT EXISTS codemode_runs_by_scope
     ON codemode_runs(scope, turn_id, ordinal);
 """
 
-priv fn dr_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+priv fn dr_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(base, "data")
     std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
     let path = std.path.join(root.clone(), "host.sqlite3")
@@ -36,7 +36,7 @@ priv fn dr_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Clock } fails {
     }
 }
 
-priv fn dr_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn dr_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }
@@ -53,7 +53,7 @@ priv fn dr_seed_legacy(
     started_ms: u64,
     ended_ms: Option<u64>,
     paused_line: Option<u64>,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let ended = match ended_ms {
         .Some(value) => sql.int(value.to_i64()),
         .None => sql.Val.Null,
@@ -93,7 +93,7 @@ priv fn dr_owner(scope: OverflowScope, conversation: str, turn: str, script: str
     }
 }
 
-priv fn dr_row_text(path: str, script_id: str, column: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn dr_row_text(path: str, script_id: str, column: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(
             "SELECT ${column} FROM codemode_runs WHERE script_id=?",
@@ -105,6 +105,7 @@ priv fn dr_row_text(path: str, script_id: str, column: str) -> Option<str> needs
 priv fn dr_text(path: str, script_id: str, column: str) -> str needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     match dr_row_text(path, script_id, column)? {
         .Some(text) => text,
@@ -112,7 +113,7 @@ priv fn dr_text(path: str, script_id: str, column: str) -> str needs {
     }
 }
 
-priv fn dr_row_int(path: str, script_id: str, column: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn dr_row_int(path: str, script_id: str, column: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(
             "SELECT ${column} FROM codemode_runs WHERE script_id=?",
@@ -122,7 +123,7 @@ priv fn dr_row_int(path: str, script_id: str, column: str) -> Option<i64> needs 
 }
 
 test "durable admission allocates ordinals per turn and counts legacy rows" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("durable-admit")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = dr_fixture(temp.path())?
@@ -152,7 +153,7 @@ test "durable admission allocates ordinals per turn and counts legacy rows" {
 }
 
 test "durable settlement is one-shot, scoped and transaction-local" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("durable-settle")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = dr_fixture(temp.path())?
@@ -188,7 +189,7 @@ test "durable settlement is one-shot, scoped and transaction-local" {
 }
 
 test "durable settlement commits once and ignores duplicate or foreign updates" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("durable-settle-commit")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = dr_fixture(temp.path())?
@@ -267,7 +268,7 @@ test "durable settlement commits once and ignores duplicate or foreign updates" 
 }
 
 test "durable restart interrupts only running legacy receipts and clamps end time" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("durable-interrupt")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = dr_fixture(temp.path())?

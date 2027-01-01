@@ -9,6 +9,7 @@ pub layer LeaderBoardRuntime(
     build_id: Option<str>,
 ): host_blood.toolkits.codemode.Runtime needs {
     host_blood.toolkits.codemode.Runtime, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn execute(
         script: host_blood.toolkits.codemode.Script,

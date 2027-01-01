@@ -77,7 +77,7 @@ priv struct RepairReceiptRow {
 /// Review moves back to the existing `retry` phase with its review payload
 /// cleared, so an old approval cannot start Merge and Verify waits for the new
 /// slices to integrate.
-pub fn queue_repair(path: str, graph: Graph, request: RepairRequest, ts_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn queue_repair(path: str, graph: Graph, request: RepairRequest, ts_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !host_blood.missions.specify.valid_uuid(graph.mission_id)
         || !host_blood.missions.specify.valid_uuid(graph.build_id)
         || graph.revision == 0

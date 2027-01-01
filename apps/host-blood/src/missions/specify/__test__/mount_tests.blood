@@ -111,13 +111,13 @@ priv fn mm_repo(dir: str, text: str) needs { std.sys.Process, std.sys.Fs } fails
     mm_git(dir, ["commit", "--quiet", "-m", "fixture"])?
 }
 
-priv fn mm_schema(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mm_schema(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(MM_SCHEMA)?
     }
 }
 
-priv fn mm_project(path: str, id: str, name: str, root: str, common: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mm_project(path: str, id: str, name: str, root: str, common: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO projects(project_id,name,root_path,common_dir) VALUES(?,?,?,?)",
@@ -131,7 +131,7 @@ priv fn mm_project(path: str, id: str, name: str, root: str, common: str) needs 
     }
 }
 
-priv fn mm_mission(path: str, members: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mm_mission(path: str, members: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec("INSERT INTO mission_proposals(proposal_id,origin_id,current_revision) VALUES(?,?,1)", [
             sql.text("p-mm"),
@@ -163,7 +163,7 @@ priv fn mm_mission(path: str, members: Vec<str>) needs { std.sys.Fs, std.sys.Clo
     }
 }
 
-priv fn mm_turn(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mm_turn(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
@@ -177,7 +177,7 @@ priv fn mm_turn(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error
     }
 }
 
-priv fn mm_finish_turn(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mm_finish_turn(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec("UPDATE specify_turns SET state='completed' WHERE turn_id=?", [
             sql.text(MM_TURN),

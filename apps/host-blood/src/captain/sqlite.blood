@@ -127,7 +127,7 @@ priv struct PlanJournalRow {
 /// (`BEGIN IMMEDIATE` for writes), and closes again. Engine failures map to
 /// [[StoreError.Unavailable]]; the typed rejections the interface names keep
 /// their own variant.
-pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Clock } {
+pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn snapshot() -> Snapshot fails { StoreError } {
         try { store_snapshot(db_path)? } catch { _ => fail .Unavailable }
     }
@@ -172,7 +172,7 @@ pub layer Store.Sqlite(db_path: str): Store needs { std.sys.Fs, std.sys.Clock } 
 
 /// Durable [[host_blood.conversations.PlanJournal]] over the same database and
 /// the same committed journal the [[Store.Sqlite]] writes.
-pub layer PlanJournal.Sqlite(db_path: str): host_blood.conversations.PlanJournal needs { std.sys.Fs, std.sys.Clock } {
+pub layer PlanJournal.Sqlite(db_path: str): host_blood.conversations.PlanJournal needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn read_after(cursor: u64) -> host_blood.conversations.JournalRead fails { host_blood.conversations.JournalError } {
         try {
             journal_read(db_path, cursor)?
@@ -195,7 +195,7 @@ priv fn plan_require_existing(path: str) needs { std.sys.Fs } fails { StoreError
 }
 
 /// Turns and the Journal head from one committed read transaction.
-priv fn store_snapshot(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_snapshot(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     plan_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let (turns, cursor) = sql.tx(|mut tx: sql.Tx| -> (Vec<Turn>, u64) {
@@ -214,7 +214,7 @@ priv fn store_snapshot(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock 
 }
 
 /// One turn from one committed read transaction.
-priv fn store_find(path: str, request_id: str) -> Option<Turn> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_find(path: str, request_id: str) -> Option<Turn> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     plan_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<Turn> {
@@ -225,7 +225,7 @@ priv fn store_find(path: str, request_id: str) -> Option<Turn> needs { std.sys.F
 
 /// Resolve a repeated request before the running-turn check, then commit the
 /// turn, its scope, its selections, and the `turn_started` event together.
-priv fn store_accept(path: str, submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.contracts.Selection, ts_ms: u64) -> Acceptance needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_accept(path: str, submission: Submission, scope: Vec<ProjectScope>, effective_selection: host_blood.contracts.Selection, ts_ms: u64) -> Acceptance needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     plan_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx_write(|mut tx: sql.Tx| -> Acceptance {
@@ -286,7 +286,7 @@ priv fn store_accept(path: str, submission: Submission, scope: Vec<ProjectScope>
 }
 
 /// Append transcript text and its `text_delta` event in one transaction.
-priv fn store_append(path: str, request_id: str, delta: str, ts_ms: u64) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_append(path: str, request_id: str, delta: str, ts_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     plan_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.tx_write(|mut tx: sql.Tx| -> bool {
@@ -317,7 +317,7 @@ priv enum CaptainDecision { Propose(str), Skip }
 
 pub fn finish_captain_turn(
     path: str, request_id: str, proposal: Option<host_blood.missions.approval.ProposalInput>, ts_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     let decision: CaptainDecision = match proposal {
         .Some(input) => .Propose(std.json.encode(input)),
         .None => .Skip,
@@ -327,7 +327,7 @@ pub fn finish_captain_turn(
 
 priv fn store_finish(
     path: str, request_id: str, terminal: Terminal, ts_ms: u64, decision: Option<CaptainDecision>,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     let columns = plan_terminal_columns(terminal)
     plan_require_existing(path)?
     try {
@@ -411,7 +411,7 @@ priv fn store_finish(
 
 /// End every unfinished turn as interrupted, keeping committed partial text and
 /// appending the matching terminal Journal event in submission order.
-priv fn store_recover(path: str, ts_ms: u64) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn store_recover(path: str, ts_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     plan_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.tx_write(|mut tx: sql.Tx| -> bool {
@@ -443,7 +443,7 @@ priv fn store_recover(path: str, ts_ms: u64) needs { std.sys.Fs, std.sys.Clock }
 
 /// Return the next committed Plan entry after `cursor`, or tell the caller to
 /// reload. `cursor == 0` starts at the first available entry.
-priv fn journal_read(path: str, cursor: u64) -> host_blood.conversations.JournalRead needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+priv fn journal_read(path: str, cursor: u64) -> host_blood.conversations.JournalRead needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     plan_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> host_blood.conversations.JournalRead {

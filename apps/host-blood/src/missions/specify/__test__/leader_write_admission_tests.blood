@@ -108,7 +108,7 @@ priv fn lwa_worktree(repo: str, data: str, base: str) -> str needs {
     path
 }
 
-priv fn lwa_seed(path: str, repo: str, base: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lwa_seed(path: str, repo: str, base: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script("CREATE TABLE projects(project_id TEXT PRIMARY KEY NOT NULL,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);")?
         let _ = sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
@@ -250,14 +250,14 @@ priv fn lwa_seed(path: str, repo: str, base: str) needs { std.sys.Fs, std.sys.Cl
     }
 }
 
-priv fn lwa_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lwa_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(statement)?
         ()
     }
 }
 
-priv fn lwa_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lwa_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<str> = sql.scalar_opt<str>(statement, [])?
         value ?? "".clone()
@@ -281,6 +281,7 @@ priv fn lwa_grant(
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     provide {
         host_blood.projects.SqliteStore(db.clone()),
@@ -339,6 +340,7 @@ priv layer LwaFakeWait(
     host_blood.toolkits.codemode.Approvals,
     host_blood.toolkits.codemode.ApprovalAuthority,
     std.sys.Fs, std.sys.Clock, sql.Db,
+    std.sys.Random,
 } {
     fn await_decision(
         approval_id: str,
@@ -423,6 +425,7 @@ priv fn lwa_admit(
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     admit_leader_write(db, request)
 }
@@ -434,14 +437,14 @@ priv fn lwa_code(decision: LeaderWriteDecision) -> str {
     }
 }
 
-priv fn lwa_receipt(db: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lwa_receipt(db: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     lwa_text(
         db,
         "SELECT status FROM codemode_pending_approvals WHERE script_id='${LWA_SCRIPT}'",
     )?
 }
 
-priv fn lwa_i64(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lwa_i64(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? 0i64

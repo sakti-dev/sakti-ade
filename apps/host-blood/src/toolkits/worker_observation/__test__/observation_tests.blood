@@ -48,13 +48,13 @@ CREATE TABLE subagent_assignments (child_id TEXT PRIMARY KEY, current_attempt TE
 CREATE TABLE subagent_attempts (attempt_id TEXT PRIMARY KEY, child_id TEXT, state TEXT, reply TEXT, final_report TEXT, blocker TEXT);
 """
 
-priv fn t_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn t_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }
 }
 
-priv fn t_params(path: str, query: str, args: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn t_params(path: str, query: str, args: [sql.Val]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(query, args)?
     }
@@ -63,6 +63,7 @@ priv fn t_params(path: str, query: str, args: [sql.Val]) needs { std.sys.Fs, std
 priv fn t_fixture(path: str) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     t_exec(path, T_SCHEMA)?
     t_exec(path, "INSERT INTO projects VALUES('${T_PROJECT_A}','Alpha'),('${T_PROJECT_B}','Beta')")?
@@ -160,7 +161,7 @@ priv fn t_bool(text: str, key: str) -> bool {
 }
 
 test "mission observation scopes Captain grants and denies foreign Projects" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("observation-mission")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -192,7 +193,7 @@ test "mission observation scopes Captain grants and denies foreign Projects" {
 }
 
 test "scope denial and invalid selectors fail closed" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("observation-denial")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -213,7 +214,7 @@ test "scope denial and invalid selectors fail closed" {
 }
 
 test "Captain observes a scoped Mission Worker and pages one attempt" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("observation-worker")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -258,7 +259,7 @@ test "Captain observes a scoped Mission Worker and pages one attempt" {
 }
 
 test "list pagination continues across authorized turns with stable binding" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("observation-page")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -286,7 +287,7 @@ test "list pagination continues across authorized turns with stable binding" {
 }
 
 test "Leader keeps an explicitly linked Explore attempt pinned" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("observation-leader")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

@@ -944,13 +944,13 @@ pub fn handoff_resume(
     build_id: str,
     request_id: str,
     ts_ms: u64,
- ) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+ ) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error, host_blood.missions.delivery.Error } {
     handoff_admit(path, mission_id, build_id, request_id, ts_ms, false)?
 }
 
 priv fn handoff_admit(
     path: str, mission_id: str, build_id: str, request_id: str, ts_ms: u64, automatic: bool,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sql.Error, host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) {
         fail host_blood.missions.delivery.Error.StoreUnavailable
     }
@@ -1279,6 +1279,7 @@ priv struct HhAdoptRow {
 /// a slice. Interrupted and already-active Workers require explicit recovery.
 pub fn adopt_ready_launch(path: str, ts_ms: u64) -> bool needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     let fetched = try {

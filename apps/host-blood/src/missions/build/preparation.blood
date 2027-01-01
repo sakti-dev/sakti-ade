@@ -142,7 +142,7 @@ priv const PREP_CHECK_LIMIT: u64 = 16u64 * 1024u64
 
 /// Mark inherited Builds that started a member before the crash as
 /// interrupted. An untouched authorization may still be prepared once.
-pub fn interrupt_started_preparing(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn interrupt_started_preparing(path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -158,7 +158,7 @@ pub fn interrupt_started_preparing(path: str) -> bool needs { std.sys.Fs, std.sy
 
 /// Return the oldest inherited Rust Build authorization with Build members
 /// still in `preparing`.
-pub fn next_inherited_preparing(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+pub fn next_inherited_preparing(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -178,6 +178,7 @@ pub fn next_inherited_preparing(path: str) -> Option<str> needs { std.sys.Fs, st
 /// when the database or Build shape is unavailable.
 pub fn prepare_inherited(path: str, data_dir: str, mission_id: str) -> i32 needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     if !host_blood.missions.specify.valid_uuid(mission_id.clone()) { return -1 }
     if !(std.sys.Fs.exists(path) ?? false) { return -1 }
@@ -301,6 +302,7 @@ priv fn prep_member(
     member: PrepMember,
 ) -> () needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { PrepFailure } {
     let expected = prep_live_location(member.location.root.clone()) catch { _ => fail .ProjectUnavailable }
     if expected != member.location {
@@ -471,7 +473,7 @@ priv fn prep_member(
     ()
 }
 
-priv fn prep_aggregate(path: str, build_id: str) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+priv fn prep_aggregate(path: str, build_id: str) -> i32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return -1 }
     let rows = try {
         provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
@@ -509,7 +511,7 @@ priv fn prep_mark_member(
     project_id: str,
     state: str,
     error_code: str,
-) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+) -> i32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let error_value = if error_code.is_empty() {
         sql.Val.Null
     } else {
@@ -524,7 +526,7 @@ priv fn prep_mark_member(
 
 priv fn prep_save_directory(
     path: str, build_id: str, project_id: str, stamp: str,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { PrepFailure } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { PrepFailure } {
     let changed = prep_db_exec(
         path,
         sql"UPDATE build_members SET directory_id=${stamp.clone()}
@@ -533,7 +535,7 @@ priv fn prep_save_directory(
     if !changed { fail .GitFailed }
 }
 
-priv fn prep_db_exec(path: str, query: sql.Query) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn prep_db_exec(path: str, query: sql.Query) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -543,7 +545,7 @@ priv fn prep_db_exec(path: str, query: sql.Query) -> bool needs { std.sys.Fs, st
     } catch { _ => false }
 }
 
-priv fn prep_approval(path: str, build_id: str) -> PrepApproval needs { std.sys.Fs, std.sys.Clock } fails { PrepFailure } {
+priv fn prep_approval(path: str, build_id: str) -> PrepApproval needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { PrepFailure } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .GitFailed }
     let raw_opt = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -727,6 +729,7 @@ priv fn prep_approved_documents(
     path: str, mission_id: str, revision: u64,
 ) -> Map<str, Vec<PrepDocument>> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { PrepFailure } {
     let projects: Map<str, Vec<PrepDocument>> = Map.new()
     if !(std.sys.Fs.exists(path) ?? false) { fail .GitFailed }
@@ -862,6 +865,7 @@ priv fn prep_include_check(
     mut documents: Vec<PrepDocument>,
 ) -> () needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { PrepFailure } {
     if documents.is_empty() { return () }
     if !host_blood.missions.specify.valid_check_script(check.script.clone()) { fail .WorktreeChanged }

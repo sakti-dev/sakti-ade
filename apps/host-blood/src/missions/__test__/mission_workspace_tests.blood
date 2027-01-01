@@ -139,20 +139,20 @@ CREATE TABLE mission_delivery_gate (
 );
 """
 
-priv fn ws_make_db(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ws_make_db(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(WS_SCHEMA)?
         sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
     }
 }
 
-priv fn ws_exec(path: str, statement: str, values: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ws_exec(path: str, statement: str, values: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(statement, values)?
     }
 }
 
-priv fn ws_seed_mission(path: str, mission_id: str, build_id: Option<str>, projects: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ws_seed_mission(path: str, mission_id: str, build_id: Option<str>, projects: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json) VALUES(?,?,1,?,'{}','{}')",
@@ -199,7 +199,7 @@ priv fn ws_seed_mission(path: str, mission_id: str, build_id: Option<str>, proje
     }
 }
 
-priv fn ws_seed_pin(path: str, build_id: str, ordinal: u64, project_id: str, base: str, tip: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ws_seed_pin(path: str, build_id: str, ordinal: u64, project_id: str, base: str, tip: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     ws_exec(
         path,
         "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit) VALUES(?,?,?,'refs/heads/main',?,?)",
@@ -213,7 +213,7 @@ priv fn ws_seed_pin(path: str, build_id: str, ordinal: u64, project_id: str, bas
     )?
 }
 
-priv fn ws_seed_slice(path: str, build_id: str, ordinal: u64, slice_id: str, project_id: str, title: str, state: str, attempt_id: str, base: str, error_code: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ws_seed_slice(path: str, build_id: str, ordinal: u64, slice_id: str, project_id: str, title: str, state: str, attempt_id: str, base: str, error_code: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let code = match error_code {
         .Some(value) => sql.text(value),
         .None => sql.Val.Null,

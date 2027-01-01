@@ -40,7 +40,7 @@ priv fn provider_list_refused(code: str) -> host_blood.toolkits.codemode.ToolRep
 /// reported with an empty page.
 pub fn provider_list_tool(
     path: str, args_json: str,
-) -> host_blood.toolkits.codemode.ToolReply needs { Catalog, std.sys.Fs, std.sys.Clock } {
+) -> host_blood.toolkits.codemode.ToolReply needs { Catalog, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let input = std.json.decode<ProviderListArgs>(args_json) ?? return provider_list_refused("invalid_provider_list_arguments")
     let offset = input.offset
     let catalog = Catalog.list() catch {

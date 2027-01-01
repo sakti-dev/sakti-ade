@@ -360,7 +360,7 @@ priv fn bw_authorization() -> host_blood.missions.build.Authorization {
 }
 
 /// A prepared database with one durable authorization and no slice yet.
-priv fn bw_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn bw_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(BW_FIXTURE_SCHEMA)?
     let _ = sql.exec_script(host_blood.missions.work_slices.SLICES_SQLITE_SCHEMA)?
@@ -386,7 +386,7 @@ priv fn bw_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error
 }
 
 /// Record the operation row an accepted approval would have committed.
-priv fn bw_seed_operation(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn bw_seed_operation(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let payload = std.json.encode(host_blood.missions.build.Request {
         request_id: BW_REQUEST, revision: 1, deliverable_id: BW_SLICE,
@@ -402,7 +402,7 @@ priv fn bw_seed_operation(path: str) needs { std.sys.Fs, std.sys.Clock } fails {
     }
 }
 
-priv fn bw_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn bw_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(statement, [])?
@@ -496,7 +496,7 @@ test "build dispatch serves the authorization, the unscheduled slice, and the ap
 
 /// Materialize, claim, and finish one Start-to-done Worker attempt so the
 /// journal holds a start and a terminal frame.
-priv fn bw_run_attempt(path: str) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.work_slices.Error } {
+priv fn bw_run_attempt(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.work_slices.Error } {
     let auth = bw_authorization()
     let _ = provide { host_blood.missions.work_slices.Slices.Sqlite(path) } {
         host_blood.missions.work_slices.Slices.materialize(auth, 1_000)?
@@ -521,7 +521,7 @@ priv fn bw_subscription(scope: str, id: str) -> host_blood.conversations.Subscri
 }
 
 test "worker subscription streams the next attempt event and idles at the head" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("build-wire-worker")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -562,7 +562,7 @@ test "worker subscription streams the next attempt event and idles at the head" 
 }
 
 test "worker subscription refuses an unknown Build, a foreign scope, and a non-subscribe request" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("build-wire-worker-refuse")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -579,7 +579,7 @@ test "worker subscription refuses an unknown Build, a foreign scope, and a non-s
 }
 
 test "worker subscription resyncs a future cursor and a gap at the head" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("build-wire-worker-resync")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

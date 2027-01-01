@@ -70,13 +70,13 @@ priv struct MpwPickReply {
     pub body: host_blood.missions.approval.MissionPermissionPick,
 }
 
-priv fn mpw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mpw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn mpw_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mpw_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(statement, [])?
@@ -84,7 +84,7 @@ priv fn mpw_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.
     value ?? -1i64
 }
 
-priv fn mpw_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mpw_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
@@ -92,7 +92,7 @@ priv fn mpw_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std
     value ?? ""
 }
 
-priv fn mpw_seed_mission(path: str, mission_id: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mpw_seed_mission(path: str, mission_id: str, mode: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(
         "INSERT INTO mission_approvals(
@@ -114,7 +114,7 @@ priv fn mpw_seed_mission(path: str, mission_id: str, mode: str) needs { std.sys.
     }
 }
 
-priv fn mpw_seed_build(path: str, mission_id: str, build_id: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mpw_seed_build(path: str, mission_id: str, build_id: str, mode: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(
         "INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id)
@@ -138,7 +138,7 @@ priv fn mpw_seed_build(path: str, mission_id: str, build_id: str, mode: str) nee
     }
 }
 
-priv fn mpw_seed_grant(path: str, sequence: i64, mission_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mpw_seed_grant(path: str, sequence: i64, mission_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(
         "INSERT INTO blood_codemode_approval_session_grants(
@@ -166,6 +166,7 @@ priv fn mpw_envelope(mission_id: str, method: str, body: str) -> str {
 
 priv fn mpw_call(method: str, path: str, text: str) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     mission_permission_route(IrohRoute { method: method.clone(), path: path.clone() }, text)
 }
@@ -181,7 +182,7 @@ priv fn mpw_error(reply: str) -> (u16, str) fails { std.json.Bad } {
 }
 
 test "mission permission wire updates before and during Build, scopes Mission, and retires grants" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("mission-permission-wire")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -218,7 +219,7 @@ test "mission permission wire updates before and during Build, scopes Mission, a
 }
 
 test "mission permission wire rejects strict payloads, wrong methods, missing Missions, and absent stores" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("mission-permission-wire-strict")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

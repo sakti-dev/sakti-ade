@@ -719,7 +719,7 @@ priv fn graph_has_cycle(deliverables: Vec<host_blood.missions.specify.Deliverabl
 
 // --- Reads ------------------------------------------------------------------
 
-priv fn store_current(path: str, mission_id: str) -> Option<Graph> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_current(path: str, mission_id: str) -> Option<Graph> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     if mission_id.is_empty() {
         fail Error.InvalidRequest
     }
@@ -767,7 +767,7 @@ priv fn graph_by_build(tx: sql.Tx, build_id: str) -> Option<Graph> needs { std.s
     })
 }
 
-priv fn store_slices(path: str, build_id: str) -> Vec<SliceView> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_slices(path: str, build_id: str) -> Vec<SliceView> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     if build_id.is_empty() {
         fail Error.InvalidRequest
     }
@@ -814,7 +814,7 @@ priv fn store_slices(path: str, build_id: str) -> Vec<SliceView> needs { std.sys
 
 // --- Claims -----------------------------------------------------------------
 
-priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_blood.missions.work_slices.Claim> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_blood.missions.work_slices.Claim> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     if attempt_id.is_empty() || attempt_id.len() > ATTEMPT_LIMIT {
         fail Error.InvalidRequest
     }
@@ -1023,7 +1023,7 @@ priv fn make_claim(tx: sql.Tx, record: SliceRecord, attempt_id: str, base_commit
 
 // --- Worker outcomes --------------------------------------------------------
 
-priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Claim, outcome: host_blood.missions.work_slices.Outcome, ts_ms: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Claim, outcome: host_blood.missions.work_slices.Outcome, ts_ms: u64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     let build_id = claim.build.build_id.clone()
     let slice_id = claim.build.deliverable.id.clone()
     if build_id.is_empty() || slice_id.is_empty() || claim.attempt_id.is_empty() || claim.attempt_id.len() > ATTEMPT_LIMIT {
@@ -1206,7 +1206,7 @@ priv fn diff_columns(plan: FinishPlan) -> (Option<str>, Option<str>) {
 
 // --- Integration ------------------------------------------------------------
 
-priv fn store_next_integration(path: str) -> Option<IntegrationJob> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_next_integration(path: str) -> Option<IntegrationJob> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     store_require_existing(path)?
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -1279,7 +1279,7 @@ priv fn store_next_integration(path: str) -> Option<IntegrationJob> needs { std.
     }
 }
 
-priv fn store_finish_integration(path: str, job: IntegrationJob, outcome: IntegrationOutcome, ts_ms: u64) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_finish_integration(path: str, job: IntegrationJob, outcome: IntegrationOutcome, ts_ms: u64) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     let build_id = job.claim.build.build_id.clone()
     let slice_id = job.claim.build.deliverable.id.clone()
     let attempt_id = job.claim.attempt_id.clone()
@@ -1423,7 +1423,7 @@ priv fn store_finish_integration(path: str, job: IntegrationJob, outcome: Integr
     }
 }
 
-priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     store_require_existing(path)?
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -1494,7 +1494,7 @@ pub fn control_worker(
     command: WorkerCommand,
     request: WorkerCommandRequest,
     ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !host_blood.missions.specify.valid_uuid(mission_id)
         || !host_blood.missions.specify.valid_uuid(request.request_id)
         || attempt_id.is_empty() || attempt_id.len() > ATTEMPT_LIMIT
@@ -1724,7 +1724,7 @@ pub fn control_worker(
 pub fn worker_stop_requested(
     path: str,
     claim: host_blood.missions.work_slices.Claim,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     store_require_existing(path)?
     if claim.attempt_id.is_empty() {
         fail .InvalidRequest
@@ -1937,7 +1937,7 @@ priv fn clear_control_intent(tx: sql.Tx, attempt_id: str, ts_ms: u64) needs { st
 /// and terminal publication.
 pub fn append_worker_text(
     path: str, claim: host_blood.missions.work_slices.Claim, delta: str, ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
@@ -2071,6 +2071,7 @@ pub fn approve_registered_with_selections(path: str, mission_id: str, request: B
 
 priv fn registered_pins(path: str, mission_id: str) -> Vec<ProjectBase> needs {
     std.sys.Fs, std.sys.Clock, host_blood.projects.Store, host_blood.projects.onboarding.Review,
+    std.sys.Random,
 } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let members = try {

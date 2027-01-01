@@ -447,6 +447,6 @@ test "real_skill_tool_reply_for_role resolves user_roots skills and validate_lau
             params_json: "{}",
             final_text: "{\"mode\":\"dag\",\"handoffs\":[]}",
         })
-        assert mode_err.verdict == "fail" && mode_err.reason.contains("unexpected_field:mode")
+        assert mode_err.verdict == "fail" && mode_err.reason.contains("handoffs_empty")
     }
 }

@@ -117,14 +117,14 @@ priv layer host_blood.projects.Store.MultiMergeFixture(cell: view std.sync.Share
     }
 }
 
-priv fn mm_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mm_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(MM_HOST_SCHEMA)?
         sql.exec_script(MERGE_SQLITE_SCHEMA)?
     }
 }
 
-priv fn mm_seed_build(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mm_seed_build(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO build_authorizations(build_id,mission_id,revision) VALUES(?,?,?)",
@@ -137,14 +137,14 @@ priv fn mm_seed_build(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql
     }
 }
 
-priv fn mm_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mm_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
     }
 }
 
-priv fn mm_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mm_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<str> = sql.scalar_opt<str>(statement, [])?
         value

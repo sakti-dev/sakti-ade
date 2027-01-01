@@ -194,6 +194,7 @@ pub layer ScriptProcess.Layered(
     std.sys.Process,
     std.sys.Clock,
     workspace_layer.XattrBridge,
+    std.sys.Random,
 } {
     fn start(run_id: str, command: RunnableScript) -> ProcessSnapshot fails { ScriptError } {
         let runtime = host_blood.projects.layer_runtime_for_root(store_root.clone())

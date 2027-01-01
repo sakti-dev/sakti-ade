@@ -20,6 +20,7 @@ priv layer WorkerExternalReads(path: str, data_root: str): host_blood.toolkits.c
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.ToolkitAuthority,
     host_blood.toolkits.codemode.CodeDbBackend,
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc,
+    std.sys.Random,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
@@ -50,6 +51,7 @@ pub fn external_codedb_call(
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     host_blood.toolkits.codemode.CodeDbBackend,
     std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let .Some((external, home)) = host_blood.projects.external_scope_from_db(db_path, data_root) else {
         return worker_scan_error("forbidden")
@@ -78,6 +80,7 @@ pub fn external_workspace_bash(
     call: host_blood.toolkits.codemode.ToolCall,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc,
+    std.sys.Random,
 } {
     let .Some(raw_cwd) = host_blood.toolkits.workspace.readonly_bash_cwd(call.args_json.clone()) else {
         return worker_scan_error("invalid_request")
@@ -97,7 +100,7 @@ pub fn external_workspace_bash(
 
 /// Read-only external dispatch after the calling role proves its live scope.
 pub fn external_workspace_read(path: str, data_root: str, call: host_blood.toolkits.codemode.ToolCall)
-    -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Random } {
     let home = std.sys.Env.var("HOME") ?? return worker_scan_error("forbidden")
     let roots = registered_external_roots(path) ?? return worker_scan_error("store_unavailable")
     let external = host_blood.toolkits.workspace.external_workspace_scope(home, data_root, roots)
@@ -109,7 +112,7 @@ pub fn external_workspace_read(path: str, data_root: str, call: host_blood.toolk
     host_blood.toolkits.codemode.ToolReply { ok: true, result_json: body }
 }
 
-priv fn registered_external_roots(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails {
+priv fn registered_external_roots(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails {
     host_blood.missions.delivery.Error,
 } {
     host_blood.projects.registered_external_roots(path)?

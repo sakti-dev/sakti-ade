@@ -22,7 +22,7 @@ priv const PS_PROJECT_B: str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 priv const PS_ATTEMPT_B: str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 priv const PS_SLICE_B: str = "slice-2"
 
-priv fn ps_seed(path: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ps_seed(path: str, mode: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
         sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
@@ -81,7 +81,7 @@ priv fn ps_seed(path: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fails 
     }
 }
 
-priv fn ps_set_generation(path: str, generation: u64) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ps_set_generation(path: str, generation: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "UPDATE blood_multi_worker_control SET generation=? WHERE attempt_id=?",
@@ -93,7 +93,7 @@ priv fn ps_set_generation(path: str, generation: u64) needs { std.sys.Fs, std.sy
     }
 }
 
-priv fn ps_set_intent(path: str, intent: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ps_set_intent(path: str, intent: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "UPDATE blood_multi_worker_control SET intent=? WHERE attempt_id=?",
@@ -108,7 +108,7 @@ priv fn ps_set_intent(path: str, intent: Option<str>) needs { std.sys.Fs, std.sy
     }
 }
 
-priv fn ps_set_mode(path: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ps_set_mode(path: str, mode: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "UPDATE blood_multi_permission_modes SET mode=? WHERE mission_id=?",
@@ -120,7 +120,7 @@ priv fn ps_set_mode(path: str, mode: str) needs { std.sys.Fs, std.sys.Clock } fa
     }
 }
 
-priv fn ps_retire_claim(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ps_retire_claim(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "UPDATE blood_multi_slices SET state='interrupted',error_code='host_interrupted',updated_ms=2
@@ -137,7 +137,7 @@ priv fn ps_retire_claim(path: str) needs { std.sys.Fs, std.sys.Clock } fails { s
     }
 }
 
-priv fn ps_add_successor(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ps_add_successor(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms)
@@ -171,7 +171,7 @@ priv fn ps_add_successor(path: str) needs { std.sys.Fs, std.sys.Clock } fails { 
     }
 }
 
-priv fn ps_seed_other_mission(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ps_seed_other_mission(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO blood_multi_builds(

@@ -19,6 +19,7 @@ priv fn evidence_refused(code: str) -> host_blood.toolkits.codemode.ToolReply {
 
 priv fn verify_skill_reply(call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply needs {
     std.sys.Fs, std.sys.Clock, std.sys.Env,
+    std.sys.Random,
 } {
     let root = host_blood.toolkits.codemode.artifacts_data_root() ?? return evidence_refused("store_unavailable")
     let path = std.path.join(root, "host.sqlite3")
@@ -46,6 +47,7 @@ priv layer MultiVerifyEvidenceFence(
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review, std.sys.Clock, std.sys.Env,
     std.sys.Fs, std.sys.Process,
+    std.sys.Random,
 } {
     fn refusal(check_pins: bool) -> Option<str> {
         let path = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB") ?? return .Some("store_unavailable")
@@ -70,6 +72,7 @@ priv layer VerifyReviewEvidenceTools(
 ): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
     VerifyEvidenceFence, host_blood.projects.Store, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
@@ -228,6 +231,7 @@ priv layer SingleVerifyEvidenceFence(
 ): VerifyEvidenceFence needs {
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process,
+    std.sys.Random,
 } {
     fn refusal(_check_pins: bool) -> Option<str> {
         let result = host_blood.missions.integration.read_result(path, input.build.build_id)

@@ -13,6 +13,7 @@ priv layer WorkerWebFetchDispatcher(
     host_blood.toolkits.codemode.Cancellation,
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots,
     std.sys.Env, std.sys.Process, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,

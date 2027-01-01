@@ -68,7 +68,7 @@ priv struct LegacyStepRow {
 /// exists for the active Build and review.
 pub fn read_legacy_merge_snapshot(
     path: str, mission: str,
-) -> Option<LegacyMergeSnapshot> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) -> Option<LegacyMergeSnapshot> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

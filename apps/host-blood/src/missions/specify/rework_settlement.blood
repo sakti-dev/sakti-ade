@@ -109,6 +109,7 @@ priv fn rework_sync_claim(
 /// the turn, operation receipt, Build binding, and activity in one transaction.
 pub fn queue_leader_rework(path: str, ts_ms: u64) -> bool needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { return false }
     let rows_opt = try {

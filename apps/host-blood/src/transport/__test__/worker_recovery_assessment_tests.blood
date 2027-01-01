@@ -175,14 +175,14 @@ priv fn wra_text(path: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.read_text(path) catch { _ => "".clone() }
 }
 
-priv fn wra_text_cell(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wra_text_cell(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
 }
 
-priv fn wra_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wra_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
@@ -200,7 +200,7 @@ priv fn wra_proc_alive(pid: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn wra_fixture(dir: str, helper_name: str) -> WraFixture needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+priv fn wra_fixture(dir: str, helper_name: str) -> WraFixture needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
     let helper = wra_install_helper(
         dir.clone(), helper_name,
         "assessment.submit_worker_recovery_advice".clone(), WRA_ADVICE.clone(),

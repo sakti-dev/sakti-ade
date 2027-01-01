@@ -414,7 +414,7 @@ pub fn worker_update_todos(
     run: CoordinationRun,
     args_json: str,
     ts_ms: u64,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoordinationError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CoordinationError } {
     if args_json.len() > 524_288u64 { fail .InvalidRequest }
     let result = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
@@ -457,7 +457,7 @@ pub fn worker_message_leader(
     run: CoordinationRun,
     args_json: str,
     ts_ms: u64,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoordinationError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CoordinationError } {
     if args_json.len() > 8192u64 { fail .InvalidRequest }
     let args = std.json.decode<MessageLeaderArgs>(args_json) ?? fail .InvalidRequest
     if !(args.kind == "progress" || args.kind == "question" || args.kind == "blocker")
@@ -528,6 +528,7 @@ pub fn worker_complete(
     ts_ms: u64,
 ) -> str needs {
     std.sys.Fs, std.sys.Clock, Checkpoint,
+    std.sys.Random,
 } fails { CoordinationError } {
     if args_json.len() > 65536u64 { fail .InvalidRequest }
     let args = std.json.decode<CompleteArgs>(args_json.clone()) ?? fail .InvalidRequest
@@ -703,6 +704,7 @@ priv fn coord_ok(value: str) -> host_blood.toolkits.codemode.ToolReply {
 /// attempt identity and the Checkpoint layer; tool arguments cannot widen it.
 pub layer WorkerCoordinationTools(db_path: str, run: CoordinationRun): host_blood.toolkits.codemode.ToolDispatcher needs {
     Checkpoint, std.sys.Clock, std.sys.Fs,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
@@ -753,7 +755,7 @@ priv fn worker_board_post(
     run: CoordinationRun,
     args_json: str,
     ts_ms: u64,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if args_json.len() > 16384u64 { return .Err("invalid_request".clone()) }
     let args = std.json.decode<host_blood.missions.board.BoardPostArgs>(args_json) ?? return .Err("invalid_request".clone())
     let result = try {
@@ -782,7 +784,7 @@ priv fn worker_board_read(
     db_path: str,
     run: CoordinationRun,
     args_json: str,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if args_json.len() > 4096u64 { return .Err("invalid_request".clone()) }
     let args = std.json.decode<host_blood.missions.board.BoardReadArgs>(args_json) ?? return .Err("invalid_request".clone())
     let result = try {

@@ -167,6 +167,7 @@ priv fn inv_missions_body(page: host_blood.missions.approval.MissionListPage) ->
 /// the existing proposal write handler keeps ownership of commands.
 priv fn mission_inventory_route_ctx(ctx: RequestCtx) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } {
     let base = ctx.path
     let raw_query = ctx.query.clone() ?? ""
@@ -217,6 +218,7 @@ priv fn mission_inventory_route_ctx(ctx: RequestCtx) -> Option<str> needs {
 
 priv fn mission_inventory_route(route: IrohRoute) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } {
     let base = match try route.path.find("?") {
         .Ok(idx) => route.path[0..idx].clone(),
@@ -244,6 +246,7 @@ priv fn mission_inventory_route(route: IrohRoute) -> Option<str> needs {
 /// Test and dispatch seam for the collection routes.
 pub fn mission_inventory_read(method: str, path: str) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } {
     mission_inventory_route(IrohRoute { method: method.clone(), path: path.clone() })
 }

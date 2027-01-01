@@ -83,6 +83,7 @@ pub fn read_overflow(
     limit_bytes: u64,
 ) -> Option<CodemodeOverflowSlice> needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } fails { ArtifactReadError } {
     let .Some(expected) = artifact_name(artifact_id.clone()) else {
         fail .InvalidRequest

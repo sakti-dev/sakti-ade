@@ -383,14 +383,14 @@ priv fn ow_saved(review: host_blood.projects.onboarding.DraftReview, confirmed: 
     }
 }
 
-priv fn ow_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ow_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(OW_HOST_SCHEMA)?
     let _ = sql.exec_script(host_blood.projects.onboarding.ONBOARDING_SQLITE_SCHEMA)?
     }
 }
 
-priv fn ow_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ow_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
         sql.text(project_id),
@@ -401,7 +401,7 @@ priv fn ow_seed_project(path: str, project_id: str, name: str) needs { std.sys.F
     }
 }
 
-priv fn ow_seed_turn(path: str, mission_id: str, attempt_id: str, kind: host_blood.projects.onboarding.TurnKind, text: str, ts_ms: u64) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.projects.onboarding.Error } {
+priv fn ow_seed_turn(path: str, mission_id: str, attempt_id: str, kind: host_blood.projects.onboarding.TurnKind, text: str, ts_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.projects.onboarding.Error } {
     provide { host_blood.projects.onboarding.Store.Sqlite(path) } {
         let _ = host_blood.projects.onboarding.Store.accept(mission_id, host_blood.projects.onboarding.TurnInput {
             attempt_id: attempt_id.clone(),
@@ -489,7 +489,7 @@ test "Onboarding Bash approval displays the exact command and pins its working d
 }
 
 test "Onboarding foreground Explore is scoped to the active draft and replays its receipt" {
-    provide { std.sys.Host, std.os.Libc, http.DnsLookup } {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
         let tmp = std.test.TempDir.with_prefix("onboarding-explore")?
         defer std.test.TempDir.close_quiet(move tmp)
         let external = std.test.TempDir.with_prefix("onboarding-explore-external")?
@@ -723,7 +723,7 @@ test "session projection keeps running, discussing, and done visible" {
 // ---------------------------------------------------------------------------------------------
 
 test "activity page hands its cursor to onboarding replay without duplicates" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-wire-activity")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -792,7 +792,7 @@ test "activity page hands its cursor to onboarding replay without duplicates" {
 // ---------------------------------------------------------------------------------------------
 
 test "confirm and complete require saved approval and replay the same commit" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-wire-approve")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -870,7 +870,7 @@ test "confirm and complete require saved approval and replay the same commit" {
 }
 
 test "a conflicting completion keeps the draft and records no commit" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-wire-conflict")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

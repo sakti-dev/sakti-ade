@@ -8,12 +8,14 @@ pub struct DraftToolOwner {
 
 pub fn draft_is_current(db: str, scope: host_blood.contracts.RunScope) -> bool needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     turn_authority(db, scope.mission_id, scope.attempt_id) is .Ok(.Specify)
 }
 
 priv fn draft_mode(db: str, mission: str) -> host_blood.contracts.PermissionMode needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.toolkits.codemode.ApprovalError } {
     let mode = host_blood.missions.approval.effective_permission_mode(db, mission) catch {
         _ => fail .StoreUnavailable,
@@ -27,6 +29,7 @@ priv fn draft_mode(db: str, mission: str) -> host_blood.contracts.PermissionMode
 
 priv layer DraftApprovalAuthority(db: str): host_blood.toolkits.codemode.ApprovalAuthority needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn generation(scope: host_blood.contracts.RunScope) -> Option<u64> fails { host_blood.toolkits.codemode.ApprovalError } {
         if draft_is_current(db, scope) { .Some(0u64) } else { .None }
@@ -56,6 +59,7 @@ priv fn draft_mutation(
     Specify, host_blood.toolkits.workspace.Files, host_blood.toolkits.workspace.Access,
     host_blood.toolkits.workspace.ProjectNames, host_blood.toolkits.codemode.ApprovalAdmission,
     host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if call.call_id == 0u64 || call.call_id > 1_000_000u64 { return refused("invalid_request") }
     if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) {
@@ -107,6 +111,7 @@ pub fn admit_draft_action(
 ) -> Result<(), str> needs {
     host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.ApprovalAdmission,
     host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if !draft_is_current(db, scope) || host_blood.toolkits.codemode.Cancellation.requested(scope) {
         return .Err("stale_leader_turn")
@@ -155,6 +160,7 @@ pub fn admit_draft_action(
 pub layer LiveDraftAccess(db: str): host_blood.toolkits.workspace.Access needs {
     host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.Cancellation,
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn mount(scope: host_blood.contracts.RunScope, project: str)
         -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
@@ -166,6 +172,7 @@ pub layer LiveDraftAccess(db: str): host_blood.toolkits.workspace.Access needs {
 priv layer DraftCodeDbAccess(db: str): host_blood.toolkits.codemode.CodeDbAccess needs {
     host_blood.toolkits.workspace.Access, host_blood.toolkits.codemode.Cancellation,
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn grant(scope: host_blood.contracts.RunScope, project_id: str)
         -> host_blood.toolkits.codemode.CodeDbGrant fails { host_blood.toolkits.codemode.CodeDbError } {
@@ -185,6 +192,7 @@ priv layer DraftCodeDbAccess(db: str): host_blood.toolkits.codemode.CodeDbAccess
 priv layer DraftCodeDbTools(db: str, root: str): host_blood.toolkits.codemode.ToolDispatcher needs {
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
     host_blood.toolkits.workspace.Access, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.os.Libc,
+    std.sys.Random,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall)
         -> host_blood.toolkits.codemode.ToolReply {
@@ -218,6 +226,7 @@ priv layer SpecifyDraftRuntime(program: str, db: str, projects: Vec<str>): host_
     host_blood.toolkits.codemode.ToolDispatcher, host_blood.toolkits.codemode.Cancellation,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     fn execute(script: host_blood.toolkits.codemode.Script) -> host_blood.toolkits.codemode.Outcome fails { host_blood.toolkits.codemode.RuntimeError } {
         let script_id = std.Uuid.text(std.Uuid.v4() ?? fail .Unavailable)

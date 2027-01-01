@@ -152,7 +152,7 @@ pub fn inventory_proposals(
     origin: Option<str>,
     limit: u64,
     after: Option<str>,
-) -> ProposalsPage needs { std.sys.Fs, std.sys.Clock } fails { InventoryError } {
+) -> ProposalsPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InventoryError } {
     if limit == 0 || limit > 100 {
         fail .InvalidRequest
     }
@@ -169,7 +169,7 @@ pub fn inventory_missions(
     path: str,
     limit: u64,
     after: Option<str>,
-) -> MissionListPage needs { std.sys.Fs, std.sys.Clock } fails { InventoryError } {
+) -> MissionListPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InventoryError } {
     if limit == 0 || limit > 100 {
         fail .InvalidRequest
     }
@@ -184,7 +184,7 @@ pub fn inventory_board(
     path: str,
     limit: u64,
     after: Option<str>,
-) -> BoardPage needs { std.sys.Fs, std.sys.Clock } fails { InventoryError } {
+) -> BoardPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InventoryError } {
     if limit == 0 || limit > 100 {
         fail .InvalidRequest
     }
@@ -198,7 +198,7 @@ pub fn inventory_board(
 pub fn read_mission(
     path: str,
     mission_id: str,
-) -> Option<DeliveryMission> needs { std.sys.Fs, std.sys.Clock } fails { InventoryError } {
+) -> Option<DeliveryMission> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InventoryError } {
     if !inv_store_exists(path)? {
         fail InventoryError.StoreUnavailable
     }
@@ -248,7 +248,7 @@ priv fn inv_proposals_at(
     origin: Option<str>,
     limit: u64,
     after: Option<str>,
-) -> ProposalsPage needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, InventoryError } {
+) -> ProposalsPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, InventoryError } {
     if !inv_store_exists(path)? {
         fail InventoryError.StoreUnavailable
     }
@@ -423,7 +423,7 @@ priv fn inv_missions_at(
     board: bool,
     limit: u64,
     after: Option<str>,
-) -> MissionListPage needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, InventoryError } {
+) -> MissionListPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, InventoryError } {
     let _ = board
     if !inv_store_exists(path)? {
         fail InventoryError.StoreUnavailable
@@ -454,7 +454,7 @@ priv fn inv_board_at(
     path: str,
     limit: u64,
     after: Option<str>,
-) -> BoardPage needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, InventoryError } {
+) -> BoardPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, InventoryError } {
     if !inv_store_exists(path)? {
         fail InventoryError.StoreUnavailable
     }
@@ -631,7 +631,7 @@ priv fn inv_mission_tx(
     tx: sql.Tx,
     mission_id: str,
     path: str,
-) -> DeliveryMission needs { std.sys.Fs, std.sys.Clock, sql.Db } fails { sql.Error, InventoryError } {
+) -> DeliveryMission needs { std.sys.Fs, std.sys.Clock, sql.Db, std.sys.Random } fails { sql.Error, InventoryError } {
     let row = tx.query_opt<InvMissionRow>(
         sql"SELECT proposal_id AS proposal_id,revision AS revision,conversation_id AS conversation_id,
                 brief_json AS brief_json,selection_json AS selection_json
@@ -767,7 +767,7 @@ priv fn inv_managed_lifecycle(
     tx: sql.Tx,
     path: str,
     mission_id: str,
-) -> Option<host_blood.missions.lifecycle.Snapshot> needs { std.sys.Fs, std.sys.Clock, sql.Db } fails { sql.Error, InventoryError } {
+) -> Option<host_blood.missions.lifecycle.Snapshot> needs { std.sys.Fs, std.sys.Clock, sql.Db, std.sys.Random } fails { sql.Error, InventoryError } {
     if !inv_table_exists(tx, "blood_multi_builds")? {
         return .None
     }
@@ -787,7 +787,7 @@ priv fn inv_card_tx(
     tx: sql.Tx,
     mission_id: str,
     path: str,
-) -> MissionCard needs { std.sys.Fs, std.sys.Clock, sql.Db } fails { sql.Error, InventoryError } {
+) -> MissionCard needs { std.sys.Fs, std.sys.Clock, sql.Db, std.sys.Random } fails { sql.Error, InventoryError } {
     let mission = inv_mission_tx(tx, mission_id.clone(), path.clone())?
     let column = ""
     let status = ""

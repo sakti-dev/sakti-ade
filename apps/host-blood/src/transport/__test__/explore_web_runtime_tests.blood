@@ -66,13 +66,13 @@ priv layer EwCancelled: host_blood.toolkits.codemode.Cancellation {
     }
 }
 
-priv fn ew_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ew_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn ew_fixture(temp: std.test.TempDir) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+priv fn ew_fixture(temp: std.test.TempDir) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(temp.path(), "data")
     std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
     let database = std.path.join(root.clone(), "host.sqlite3")
@@ -120,6 +120,7 @@ priv fn ew_call(
     host_blood.toolkits.codemode.Cancellation,
     std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs,
     std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     provide { EwInner } {
         provide { RoleWebFetchDispatcher(.Subagent, path, root, script_id, deadline) } {
@@ -156,6 +157,8 @@ test "explore web: native dispatcher passes through pinned tools and enforces de
     provide {
         std.sys.Host, std.os.Libc, http.DnsLookup,
         host_blood.toolkits.codemode.NoCancellation,
+        tls.awslc.Sys,
+        tls.awslc.Live,
     } {
         let dir = std.test.TempDir.with_prefix("sakti-explore-web")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -200,6 +203,8 @@ test "explore web: native dispatcher ignores missing helper env and enforces SSR
     provide {
         std.sys.Host, std.os.Libc, http.DnsLookup,
         host_blood.toolkits.codemode.NoCancellation,
+        tls.awslc.Sys,
+        tls.awslc.Live,
     } {
         provide { std.sys.Env.Test } {
             let original = std.sys.Env.var("SAKTI_BLOOD_WEB_FETCH_HELPER")
@@ -224,6 +229,8 @@ test "explore web: runtime layer installs the dispatcher and refuses a cancelled
     provide {
         EwInner, EwCancelled, std.sys.Host, std.os.Libc,
         http.DnsLookup,
+        tls.awslc.Sys,
+        tls.awslc.Live,
     } {
         let script = host_blood.toolkits.codemode.Script {
             scope: ew_scope(),

@@ -96,6 +96,7 @@ priv fn merge_repair_outcome(
     settled: Option<host_blood.toolkits.codemode.AssessmentSettlementReceipt>,
 ) -> host_blood.missions.merge.MergeRepairOutcome needs {
     host_blood.missions.MergeAssessmentEvidence, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } {
     if !host_blood.missions.merge_assessment_pins(runner.path, runner.root, request.operation_id, false) {
         return .ConflictChanged

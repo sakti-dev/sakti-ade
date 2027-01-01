@@ -93,7 +93,7 @@ priv struct SnapshotRow {
     pub diff_patch: Option<str>,
 }
 
-pub fn next_candidate(path: str) -> Option<Candidate> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn next_candidate(path: str) -> Option<Candidate> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let candidate = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -136,7 +136,7 @@ pub fn next_candidate(path: str) -> Option<Candidate> needs { std.sys.Fs, std.sy
     candidate
 }
 
-pub fn begin_delivery(path: str, job: Job) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn begin_delivery(path: str, job: Job) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let revision_i64 = job.build.revision.to_i64()
     try {
@@ -155,11 +155,11 @@ pub fn begin_delivery(path: str, job: Job) needs { std.sys.Fs, std.sys.Clock } f
     }
 }
 
-pub fn start_review(path: str, job: Job, commit: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn start_review(path: str, job: Job, commit: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     write_result(path, job, "integrating", "verifying", .Some(commit.clone()), .None)?
 }
 
-pub fn block_integration(path: str, job: Job, code: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn block_integration(path: str, job: Job, code: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     write_result(path, job, "integrating", "integration_blocked", .None, .Some(.Blocked { code: code.clone() }))?
 }
 
@@ -205,7 +205,7 @@ pub fn finish_review_with_receipt(path: str, job: Job, commit: str, verdict: hos
     if changed != 1i64 { fail .StoreUnavailable }
 }
 
-pub fn recover_delivery(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn recover_delivery(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let verdict: host_blood.missions.verify.Verdict = .Blocked { code: "host_interrupted" }
     let verdict_json = std.json.encode(verdict)
@@ -218,7 +218,7 @@ pub fn recover_delivery(path: str) needs { std.sys.Fs, std.sys.Clock } fails { E
     }
 }
 
-pub fn read_result(path: str, build_id: str) -> Option<ResultView> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn read_result(path: str, build_id: str) -> Option<ResultView> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -238,7 +238,7 @@ pub fn read_result(path: str, build_id: str) -> Option<ResultView> needs { std.s
     result
 }
 
-pub fn read_snapshot(path: str, mission_id: str) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn read_snapshot(path: str, mission_id: str) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let snapshot = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -316,7 +316,7 @@ priv fn receipt_row(row: ResultRow, build_id: str) -> Option<ResultView> fails {
     })
 }
 
-priv fn write_result(path: str, job: Job, expected: str, phase: str, commit: Option<str>, verdict: Option<host_blood.missions.verify.Verdict>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn write_result(path: str, job: Job, expected: str, phase: str, commit: Option<str>, verdict: Option<host_blood.missions.verify.Verdict>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let commit_value = host_blood.db.sql_opt_text(commit.clone())
     let commit_match = host_blood.db.sql_opt_text(commit.clone())
@@ -353,7 +353,7 @@ pub fn retry_review_command(
     path: str,
     mission: str,
     request: host_blood.missions.verify.ReviewCommandRequest,
-) -> host_blood.missions.verify.ReviewCommandOutcome needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.verify.ReviewCommandError } {
+) -> host_blood.missions.verify.ReviewCommandOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.verify.ReviewCommandError } {
     if !host_blood.missions.specify.valid_uuid(mission.clone())
         || !host_blood.missions.specify.valid_uuid(request.request_id.clone())
         || !host_blood.missions.specify.valid_uuid(request.review_id.clone())
@@ -425,7 +425,7 @@ pub fn retry_review_command(
 }
 
 /// Queue a fresh review only after a prior review was blocked.
-pub fn retry_review(path: str, mission: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn retry_review(path: str, mission: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let changed = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -439,7 +439,7 @@ pub fn retry_review(path: str, mission: str) -> bool needs { std.sys.Fs, std.sys
     changed == 1i64
 }
 
-pub fn start_reverify(path: str, job: Job, commit: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn start_reverify(path: str, job: Job, commit: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let revision_i64 = job.build.revision.to_i64()
     let changed = try {

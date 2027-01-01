@@ -43,6 +43,7 @@ pub service SkillsApi {
 
 priv fn dispatch_skill_registry_ctx(action: str, ctx: RequestCtx) -> str needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let path = std.sys.Env.var("SAKTI_BLOOD_PROJECT_DB") ?? return iroh_error(503, "store_unavailable")
     provide { host_blood.skills.Registry.Sqlite(path) } {

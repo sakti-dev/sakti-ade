@@ -207,7 +207,7 @@ priv fn ar_private_cwd(
 priv fn ar_attempt_parked(
     path: str,
     binding: host_blood.toolkits.codemode.AssessmentBinding,
-) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<bool> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     let parked = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

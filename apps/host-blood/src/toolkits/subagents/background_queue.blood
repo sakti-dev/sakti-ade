@@ -17,6 +17,7 @@ pub struct BackgroundCandidate {
 
 pub fn next_background_candidate(path: str) -> Option<BackgroundCandidate> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { JournalError } {
     background_candidate_for(path, .None)?
 }
@@ -40,6 +41,7 @@ priv struct BackgroundCandidateRow {
 
 pub fn background_candidate_for(path: str, scope_key: Option<str>) -> Option<BackgroundCandidate> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { JournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let found = try {

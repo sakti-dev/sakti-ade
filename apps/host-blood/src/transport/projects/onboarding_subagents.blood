@@ -113,6 +113,7 @@ priv layer OnboardingSubagentTools(
     host_blood.toolkits.workspace.Access, host_blood.toolkits.workspace.Scan, host_blood.toolkits.workspace.ProjectNames,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         if call.name != "subagent.run" { return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call) }

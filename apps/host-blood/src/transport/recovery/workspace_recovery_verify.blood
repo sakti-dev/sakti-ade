@@ -3,6 +3,7 @@ namespace host_blood
 /// Candidate discovery only. The role must recheck exact authority and proof before publishing a decision.
 pub fn verify_workspace_recovery_candidates(path: str) -> Vec<WorkspaceRecoveryCandidate> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     workspace_recovery_candidate_rows(path, "SELECT r.review_id,r.run_id,'Independent Verify review' FROM verify_runs r
      JOIN lifecycle_state s ON s.review_id=r.review_id
@@ -71,6 +72,7 @@ priv fn verify_recovery_blocker(
 
 pub fn list_verify_workspace_recovery(path: str) -> Vec<str> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     let candidates = verify_workspace_recovery_candidates(path.clone())?
     if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
@@ -108,6 +110,7 @@ pub fn resume_verify_workspace_recovery(
     path: str, request_id: str, target: WorkspaceRecoveryTarget,
 ) -> WorkspaceRecoveryResult needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     if target.scope != "verify" { fail .Invalid }
     try {

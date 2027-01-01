@@ -6,6 +6,7 @@ pub fn capture_specify_subagent_pin(
     path: str, project_id: str, name: str,
 ) -> host_blood.captain.EvidencePin needs {
     host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.toolkits.subagents.DispatchError } {
     provide { host_blood.captain.ExplorationPins.Git(path) } {
         host_blood.captain.ExplorationPins.pin(host_blood.captain.ProjectScope {
@@ -27,6 +28,7 @@ pub fn reopen_specify_subagent_pin(
     multiple: bool,
 ) -> host_blood.captain.EvidencePin needs {
     host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.toolkits.subagents.DispatchError } {
     if !host_blood.captain.valid_commit_id(commit.clone()) {
         fail .ParentRevalidationFailed

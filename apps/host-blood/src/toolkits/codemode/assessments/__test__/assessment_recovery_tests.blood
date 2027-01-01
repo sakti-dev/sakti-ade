@@ -124,6 +124,7 @@ priv layer ArMismatchVerifier: AssessmentRecoveryVerifier {
 
 priv layer ArMutatingVerifier(path: str, query: str): AssessmentRecoveryVerifier needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn verify(candidate: AssessmentRecoveryCandidate) -> Option<AssessmentWitnessProof> {
         try {
@@ -148,7 +149,7 @@ priv layer ArMutatingVerifier(path: str, query: str): AssessmentRecoveryVerifier
     }
 }
 
-priv fn ar_t_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ar_t_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }
@@ -156,7 +157,7 @@ priv fn ar_t_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fai
 
 priv fn ar_t_exec_params(
     path: str, query: str, params: [sql.Val],
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(query, params)?
     }
@@ -164,7 +165,7 @@ priv fn ar_t_exec_params(
 
 priv fn ar_t_rows(
     path: str, query: str, params: [sql.Val],
-) -> sql.Rows needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> sql.Rows needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, query, params, 0u64)? {
             sql.BatchOut.Rows { rows } => rows,
@@ -175,7 +176,7 @@ priv fn ar_t_rows(
 
 priv fn ar_t_text(
     path: str, query: str, params: [sql.Val],
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let rows = ar_t_rows(path, query, params)?
     let .Some(record) = rows.items.get_view(0u64) else { return .None }
     let .Some(view_cell) = record.vals.get_view(0u64) else { return .None }
@@ -187,7 +188,7 @@ priv fn ar_t_text(
 
 priv fn ar_t_int(
     path: str, query: str, params: [sql.Val],
-) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let rows = ar_t_rows(path, query, params)?
     let .Some(record) = rows.items.get_view(0u64) else { return -999999i64 }
     let .Some(view_cell) = record.vals.get_view(0u64) else { return -999999i64 }
@@ -198,6 +199,7 @@ priv fn ar_t_int(
 priv fn ar_t_schema(path: str) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     ar_t_exec(path, ART_SCHEMA)?
 }
@@ -207,6 +209,7 @@ priv fn ar_t_insert_session(
 ) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     ar_t_exec_params(
         path,
@@ -234,6 +237,7 @@ priv fn ar_t_insert_attempt(
 ) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     let previous_bind = match previous.clone() {
         .Some(text) => sql.text(text),
@@ -266,6 +270,7 @@ priv fn ar_t_insert_attempt(
 priv fn ar_t_seed_default(path: str) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     ar_t_schema(path.clone())?
     ar_t_insert_session(
@@ -288,6 +293,7 @@ priv fn ar_t_insert_request(
 ) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     let targets = "[{\"scope\":\"assessment\",\"mission_id\":\"${ART_SESSION}\",\"attempt_id\":\"${attempt_id}\"}]"
     ar_t_exec_params(
@@ -311,6 +317,7 @@ priv fn ar_t_request(request_id: str, attempt_id: str) -> AssessmentRecoveryRequ
 priv fn ar_t_count_attempts(path: str) -> i64 needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     ar_t_int(
         path,
@@ -322,6 +329,7 @@ priv fn ar_t_count_attempts(path: str) -> i64 needs {
 priv fn ar_t_count_results(path: str) -> i64 needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     ar_t_int(
         path,
@@ -335,6 +343,7 @@ priv fn ar_t_receipt_outcome(
 ) -> Option<str> needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     ar_t_text(
         path,
@@ -351,6 +360,7 @@ priv fn ar_t_receipt_reason(
 ) -> Option<str> needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     ar_t_text(
         path,
@@ -366,6 +376,7 @@ test "assessment recovery classifies candidates with exact reason precedence" {
     provide {
         std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live,
         ArAcceptVerifier,
+        std.sys.Random.Live,
     } {
         let temp = std.test.TempDir.with_prefix("assessment-recovery-list")?
         defer std.test.TempDir.close_quiet(move temp)

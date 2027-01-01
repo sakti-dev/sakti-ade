@@ -185,7 +185,7 @@ priv fn profiles_decode_preferences(document: str) -> ModelPreferences fails { C
 
 // --- Profiles ----------------------------------------------------------------
 
-priv fn profiles_list(path: str) -> AgentProfiles needs { std.sys.Fs, std.sys.Clock } fails { ConfigError } {
+priv fn profiles_list(path: str) -> AgentProfiles needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConfigError } {
     profiles_require_existing(path)?
     let rows = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -208,7 +208,7 @@ priv fn profiles_list(path: str) -> AgentProfiles needs { std.sys.Fs, std.sys.Cl
     AgentProfiles { profiles: profiles }
 }
 
-priv fn profiles_find(path: str, profile_id: str) -> Option<AgentProfile> needs { std.sys.Fs, std.sys.Clock } fails { ConfigError } {
+priv fn profiles_find(path: str, profile_id: str) -> Option<AgentProfile> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConfigError } {
     let .Some(canonical) = profiles_uuid(profile_id) else { fail .InvalidRequest }
     profiles_require_existing(path)?
     let result = try {
@@ -368,7 +368,7 @@ priv fn profiles_receipt_tx(tx: sql.Tx, request_id: str) -> Option<ProfileReceip
 
 // --- Model preferences -------------------------------------------------------
 
-priv fn profiles_model_preferences(path: str, agent_id: str) -> ModelPreferences needs { Catalog, std.sys.Fs, std.sys.Clock } fails { ConfigError } {
+priv fn profiles_model_preferences(path: str, agent_id: str) -> ModelPreferences needs { Catalog, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConfigError } {
     if !valid_agent_id(agent_id.clone()) {
         fail .InvalidRequest
     }
@@ -389,7 +389,7 @@ priv fn profiles_model_preferences(path: str, agent_id: str) -> ModelPreferences
     result
 }
 
-priv fn profiles_save_model_preferences(path: str, agent_id: str, request: ModelPreferences) -> ModelPreferences needs { Catalog, std.sys.Fs, std.sys.Clock } fails { ConfigError } {
+priv fn profiles_save_model_preferences(path: str, agent_id: str, request: ModelPreferences) -> ModelPreferences needs { Catalog, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ConfigError } {
     if !valid_agent_id(agent_id.clone()) {
         fail .InvalidRequest
     }

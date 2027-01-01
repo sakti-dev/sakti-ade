@@ -54,6 +54,7 @@ priv fn mission_permission_route_ctx(
     std.sys.Env,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     let mission_id = ctx.param("mission_id") ?? return .None
     let text = ctx.body
@@ -82,6 +83,7 @@ priv fn mission_permission_route(
     std.sys.Env,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     let mission_id = match_mission_segment(route.path, "/permission-mode") ?? return .None
     if route.method != "PUT" { return .Some(iroh_error(405u16, "invalid_request")) }

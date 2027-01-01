@@ -146,6 +146,7 @@ pub fn attach_explore_report(
 ) -> ExploreReportAttachment needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { ExploreReportError } {
     if !er_canonical_uuid(mission_id) || !er_canonical_uuid(worker_id) {
         fail .InvalidRequest

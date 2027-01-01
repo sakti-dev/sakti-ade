@@ -131,7 +131,7 @@ priv fn pv_repo(root: str) needs { std.sys.Process, std.sys.Fs } fails {
     pv_git(root.clone(), ["commit", "--quiet", "-m", "baseline"])?
 }
 
-priv fn pv_schema(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pv_schema(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(PV_SCHEMA)?
     }
@@ -156,7 +156,7 @@ priv fn pv_seed(
     approved: Option<u64>,
     build: Option<str>,
     check: Option<host_blood.missions.specify.VerificationCheck>,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let common = std.path.resolve(std.path.join(root.clone(), ".git")) ?? std.path.join(root.clone(), ".git")
         let _ = sql.exec(
@@ -199,7 +199,7 @@ priv fn pv_seed(
     }
 }
 
-priv fn pv_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pv_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
@@ -213,6 +213,7 @@ priv fn pv_worktree_fixture(
     check_source: str,
 ) -> str needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { std.sys.IoError, std.sys.Nonzero, sql.Error, PreviewError } {
     let branch = "sakti/m/${PV_MISSION}/${PV_PROJECT}"
     let tree = worktree_path(data.clone(), PV_MISSION, PV_PROJECT)
@@ -254,7 +255,7 @@ priv fn pv_worktree_fixture(
 }
 
 test "approved preview pins the commit and check without authorizing a Build or mutating Git" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("build-preview-approved")?
         defer std.test.TempDir.close_quiet(move dir)
         let data = std.path.resolve(dir.path()) ?? dir.path()
@@ -312,7 +313,7 @@ test "approved preview pins the commit and check without authorizing a Build or 
 }
 
 test "unapproved revision is refused without authorizing anything" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("build-preview-unapproved")?
         defer std.test.TempDir.close_quiet(move dir)
         let data = std.path.resolve(dir.path()) ?? dir.path()
@@ -337,7 +338,7 @@ test "unapproved revision is refused without authorizing anything" {
 }
 
 test "reviewed changes include the check snapshot and pinned commit without moving refs" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("build-preview-changes")?
         defer std.test.TempDir.close_quiet(move dir)
         let data = std.path.resolve(dir.path()) ?? dir.path()
@@ -399,7 +400,7 @@ test "reviewed changes include the check snapshot and pinned commit without movi
 }
 
 test "moved worktree is a conflict and a started Build refuses Specification changes" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("build-preview-moved")?
         defer std.test.TempDir.close_quiet(move dir)
         let data = std.path.resolve(dir.path()) ?? dir.path()
@@ -444,7 +445,7 @@ test "moved worktree is a conflict and a started Build refuses Specification cha
 }
 
 test "reviewed documents commit their snapshot and reject a live edit after review" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("build-preview-documents")?
         defer std.test.TempDir.close_quiet(move dir)
         let data = std.path.resolve(dir.path()) ?? dir.path()
@@ -490,7 +491,7 @@ test "reviewed documents commit their snapshot and reject a live edit after revi
 }
 
 test "inherited Build preparation pins one managed worktree and consumes the authorization" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("inherited-build-preparation")?
         defer std.test.TempDir.close_quiet(move dir)
         let data = std.path.resolve(dir.path())?

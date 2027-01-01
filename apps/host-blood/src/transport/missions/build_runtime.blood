@@ -151,7 +151,7 @@ pub layer BuildBases.Projects: host_blood.missions.build.Bases needs {
 /// carries the attempt as its turn (`turn_id`), matching the landed journal
 /// and the head cursor [[work_slice_read_wire]] reports. A Build with no slice
 /// row, or an unknown Build, is not a subscription this stream can serve.
-pub fn poll_worker(path: str, subscription: host_blood.conversations.Subscription, cursor: u64) -> host_blood.conversations.PollResult needs { std.sys.Fs, std.sys.Clock } {
+pub fn poll_worker(path: str, subscription: host_blood.conversations.Subscription, cursor: u64) -> host_blood.conversations.PollResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if subscription.type != "subscribe" || subscription.scope != "worker" || subscription.id.is_empty() {
         return .InvalidSubscription
     }
@@ -184,7 +184,7 @@ priv fn poll_worker_view(build_id: str, cursor: u64) -> host_blood.conversations
 }
 
 /// Vibe has no verified Host-only tool boundary for restricted Worker modes.
-priv fn vibe_worker_blocker(path: str, mission: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn vibe_worker_blocker(path: str, mission: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     match try host_blood.missions.delivery.permission_mode(path, mission) {
         .Ok(.FullAccess) => .None,
         .Ok(_) => .Some("unsupported_permission_mode"),

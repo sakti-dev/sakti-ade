@@ -30,6 +30,7 @@ pub layer CaptainRoleTools(
     host_blood.agents.Catalog,
     host_blood.toolkits.codemode.CodeDbAccess, host_blood.toolkits.codemode.CodeDbBackend,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
@@ -122,6 +123,7 @@ priv fn captain_project_tool(
     path: str, project_ids: Vec<str>, call: host_blood.toolkits.codemode.ToolCall,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     let key: Option<str> = .None
     if call.name == "project.open" {
@@ -224,7 +226,7 @@ priv layer PlanChildTools(pins: Vec<host_blood.captain.EvidencePin>): host_blood
 
 priv fn foreground_external_parent(
     path: str, parent: host_blood.toolkits.subagents.ParentGrant, spec: host_blood.toolkits.subagents.ChildSpec,
-) -> host_blood.toolkits.subagents.ParentGrant needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails {
+) -> host_blood.toolkits.subagents.ParentGrant needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails {
     host_blood.toolkits.subagents.DispatchError,
 } {
     let .Some(requested) = spec.paths else { return parent.clone() }

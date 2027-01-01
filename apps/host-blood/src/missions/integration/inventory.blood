@@ -85,7 +85,7 @@ priv struct SingleDeliveryResultRow {
     pub result: Option<str>,
 }
 
-pub fn snapshot(path: str, mission: str) -> WorkerIntegrationSnapshot needs { std.sys.Fs, std.sys.Clock } fails { InventoryError } {
+pub fn snapshot(path: str, mission: str) -> WorkerIntegrationSnapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { InventoryError } {
     if !host_blood.missions.specify.valid_uuid(mission) {
         fail .InvalidRequest
     }
@@ -96,7 +96,7 @@ pub fn snapshot(path: str, mission: str) -> WorkerIntegrationSnapshot needs { st
     }
 }
 
-priv fn inv_snapshot(path: str, mission: str) -> WorkerIntegrationSnapshot needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, InventoryError } {
+priv fn inv_snapshot(path: str, mission: str) -> WorkerIntegrationSnapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, InventoryError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail InventoryError.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> WorkerIntegrationSnapshot {
@@ -677,6 +677,7 @@ pub fn retry_integration(
     host_blood.projects.Store,
     host_blood.projects.CheckoutResolver,
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+    std.sys.Random,
 } fails { IntegrationRetryError } {
     if !host_blood.missions.specify.valid_uuid(mission)
         || !host_blood.missions.specify.valid_uuid(attempt)
@@ -725,6 +726,7 @@ pub fn retry_integration(
 
 priv fn retry_read(path: str, mission: str, attempt: str, request_id: str) -> IntegrationRetryLookup needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, IntegrationRetryError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail IntegrationRetryError.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -1040,7 +1042,7 @@ priv fn retry_accept(
     request_id: str,
     expected: IntegrationRetryCheck,
     ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, IntegrationRetryError } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, IntegrationRetryError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail IntegrationRetryError.StoreUnavailable }
     let ts_i64 = ts_ms.to_i64()
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -1885,7 +1887,7 @@ priv fn retry_accept_legacy(
     request_id: str,
     prepared: LegacyPrepared,
     ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, IntegrationRetryError } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, IntegrationRetryError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail IntegrationRetryError.StoreUnavailable }
     let ts_i64 = ts_ms.to_i64()
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

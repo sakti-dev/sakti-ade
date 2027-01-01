@@ -1240,6 +1240,7 @@ priv fn wrc_row(title: str, mission: str, attempt: str, check: WrcCheck) -> Opti
 /// Candidate discovery only. The role must recheck exact authority and proof before publishing a decision.
 pub fn worker_workspace_recovery_candidates(path: str) -> Vec<WorkspaceRecoveryCandidate> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
     try {

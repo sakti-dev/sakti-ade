@@ -48,6 +48,7 @@ priv struct CurrentAttemptRow {
 /// Fence running Captain background providers during graceful shutdown.
 pub fn interrupt_plan_background(path: str, ended_ms: u64) -> () needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { JournalError } {
     let ended = journal_int(ended_ms)?
     let _ = try {
@@ -301,6 +302,7 @@ pub fn claim_child(
     path: str, parent: Parent, child_id: str, attempt_id: str,
 ) -> bool needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { JournalError } {
     let scope = host_blood.toolkits.codemode.scope_key(parent.scope)
     let changed = try {
@@ -335,6 +337,7 @@ pub fn settle_child(
     status: str, result_json: str,
 ) -> bool needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { JournalError } {
     let scope = host_blood.toolkits.codemode.scope_key(parent.scope)
     let attempt_state = match status.clone() {
@@ -432,6 +435,7 @@ pub fn recover_children(
     path: str, ended_ms: u64,
 ) -> u64 needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { JournalError } {
     let ended = journal_int(ended_ms)?
     let result = try {

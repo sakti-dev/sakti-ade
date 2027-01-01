@@ -18,7 +18,7 @@ test "sequential launch keeps the approved checklist order and titles" {
 }
 
 test "graph launch settlement publishes one accepted graph and drops an interrupted draft" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("specify-launch-settle")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

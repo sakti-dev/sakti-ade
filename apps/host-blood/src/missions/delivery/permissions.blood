@@ -41,7 +41,7 @@ priv struct PermissionModeRow {
 /// of an already accepted request ID within the same Mission. The same ID
 /// with a different mode conflicts; another Mission may use the same ID
 /// independently.
-pub fn set_permission_mode(path: str, mission_id: str, request: PermissionModeRequest) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn set_permission_mode(path: str, mission_id: str, request: PermissionModeRequest) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !host_blood.missions.specify.valid_uuid(mission_id)
         || !host_blood.missions.specify.valid_uuid(request.request_id)
     {
@@ -116,7 +116,7 @@ pub fn set_permission_mode(path: str, mission_id: str, request: PermissionModeRe
 /// Existing and unconfigured Missions inherit `FullAccess`. An old database
 /// without the permission table also reads as `FullAccess` until the setter
 /// initializes it.
-pub fn permission_mode(path: str, mission_id: str) -> host_blood.contracts.PermissionMode needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn permission_mode(path: str, mission_id: str) -> host_blood.contracts.PermissionMode needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !host_blood.missions.specify.valid_uuid(mission_id) {
         fail .InvalidRequest
     }

@@ -67,7 +67,7 @@ priv layer SettlementCancelFor(attempt_id: str): Cancellation {
     }
 }
 
-priv fn as_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn as_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }
@@ -76,18 +76,19 @@ priv fn as_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails
 priv fn as_schema(path: str) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     as_exec(path.clone(), AS_SCHEMA)?
     as_exec(path, "INSERT INTO valid_assessment_parents VALUES('parent-1')")?
 }
 
-priv fn as_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn as_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(query, [])?
     }
 }
 
-priv fn as_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn as_count(path: str, table: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let loaded: Option<i64> = sql.scalar_opt<i64>("SELECT count(*) FROM ${table}", [])?
         let value: i64 = match loaded {
@@ -121,7 +122,7 @@ priv fn as_seed(
     parent_id: str,
     successor: bool,
     submission: Option<str>,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let kind_key = match kind {
         .Worker => "worker",
         .Merge => "merge",
@@ -168,7 +169,7 @@ priv fn as_seed(
 
 priv fn as_rearm(
     path: str, attempt_id: str, submission: Option<str>,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let submission_value = match submission.clone() {
             .Some(value) => sql.text(value),

@@ -157,14 +157,14 @@ priv fn d_versions() -> Vec<SkillVersion> {
     ]
 }
 
-priv fn d_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn d_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(SKILL_DELIVERY_SQLITE_SCHEMA)?
     }
 }
 
 test "delivery: prepare filters enabled versioned skills by role and bounded Project scope" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-filter")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -186,7 +186,7 @@ test "delivery: prepare filters enabled versioned skills by role and bounded Pro
 }
 
 test "delivery: repeated prepare and read stay pinned after publish or disable" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-pin")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -268,7 +268,7 @@ test "delivery: repeated prepare and read stay pinned after publish or disable" 
 }
 
 test "delivery: empty prepare stays pinned and ungranted reads are refused" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-empty")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -318,7 +318,7 @@ test "delivery: empty prepare stays pinned and ungranted reads are refused" {
 }
 
 test "delivery: stale generation is refused but historical receipt lookup still replays" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-stale")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -391,7 +391,7 @@ test "delivery: stale generation is refused but historical receipt lookup still 
 }
 
 test "delivery: read_skill_tool accepts skill_id and optional path, rejects other fields and returns the pinned body" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-tool")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -432,7 +432,7 @@ test "delivery: read_skill_tool accepts skill_id and optional path, rejects othe
 }
 
 test "delivery: canonical worker read_skill lists granted metadata and serves pinned names" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-canonical")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -489,7 +489,7 @@ test "delivery: canonical worker read_skill lists granted metadata and serves pi
 }
 
 test "delivery: canonical worker list and read honor pinned revision and current enablement" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("skill-delivery-current")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

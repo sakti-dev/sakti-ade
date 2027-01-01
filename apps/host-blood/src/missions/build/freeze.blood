@@ -228,7 +228,7 @@ priv fn fz_selection(mission_id: str) -> Option<(str, u64, host_blood.missions.s
 
 priv fn fz_selection_at(
     path: str, mission_id: str,
-) -> Option<(str, u64, host_blood.missions.specify.OrchestrationModes)> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<(str, u64, host_blood.missions.specify.OrchestrationModes)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -302,7 +302,7 @@ priv fn fz_member(mission_id: str, revision: u64, project_id: str) -> Option<Fre
 
 priv fn fz_member_at(
     path: str, mission_id: str, revision: u64, project_id: str,
-) -> Option<FreezeMember> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<FreezeMember> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -327,7 +327,7 @@ priv fn fz_prepared(member: FreezeMember) -> str needs { sql.Db } fails { sql.Er
     }
 }
 
-priv fn fz_prepared_at(path: str, member: FreezeMember) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn fz_prepared_at(path: str, member: FreezeMember) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return member.base_commit.clone() }
     let prepared = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -344,6 +344,7 @@ priv fn fz_approved_check(
     revision: u64,
 ) -> Result<(host_blood.missions.specify.VerificationCheck, Option<host_blood.missions.specify.VerificationCheckSnapshot>, str), str> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if !(std.sys.Fs.exists(db_path) ?? false) { return .Err("contract_freeze_invalid".clone()) }
     let raw_opt = try {
@@ -399,7 +400,7 @@ priv fn fz_stored_check(build_id: str, step_id: str) -> Option<FreezeCheckReceip
     }
 }
 
-priv fn fz_stored_check_at(path: str, build_id: str, step_id: str) -> Option<FreezeCheckReceipt> needs { std.sys.Fs, std.sys.Clock } {
+priv fn fz_stored_check_at(path: str, build_id: str, step_id: str) -> Option<FreezeCheckReceipt> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -427,7 +428,7 @@ priv fn fz_record_check(
 
 priv fn fz_record_check_at(
     path: str, build_id: str, step_id: str, check: FreezeCheckReceipt, ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -454,7 +455,7 @@ priv fn fz_record_receipt(
 
 priv fn fz_record_receipt_at(
     path: str, build_id: str, receipt: FreezeReceipt, ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -621,6 +622,7 @@ pub fn publish_freeze(
 ) -> Result<str, str> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
     host_blood.projects.onboarding.Review,
+    std.sys.Random,
 } {
     let .Some((mode, revision, modes)) = fz_selection_at(db_path.clone(), mission_id.clone()) else {
         return .Err("contract_freeze_invalid".clone())
@@ -808,6 +810,7 @@ pub fn checked_freeze_receipts(
     mission_id: str,
 ) -> Result<Vec<FreezeReceipt>, str> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     let .Some((mode, revision, modes)) = fz_selection_at(db_path.clone(), mission_id.clone()) else {
         return .Ok([])

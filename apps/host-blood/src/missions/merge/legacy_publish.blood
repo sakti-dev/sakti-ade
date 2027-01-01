@@ -42,7 +42,7 @@ priv struct EffectRow {
 
 pub fn legacy_merge_owns_approval(
     path: str, mission: str, request: str,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -152,7 +152,7 @@ priv fn legacy_has_conflict(tx: sql.Tx, review: str) -> bool needs { std.sys.Fs,
     false
 }
 
-pub fn park_legacy_merge_publications(path: str) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+pub fn park_legacy_merge_publications(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -170,7 +170,7 @@ pub fn park_legacy_merge_publications(path: str) needs { std.sys.Fs, std.sys.Clo
     } catch { _ => fail .Unavailable }
 }
 
-pub fn claim_legacy_merge(path: str) -> Option<MergeAssessmentJob> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+pub fn claim_legacy_merge(path: str) -> Option<MergeAssessmentJob> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     maj_claim(path, 2i64)?
 }
 
@@ -178,7 +178,7 @@ pub fn claim_legacy_merge(path: str) -> Option<MergeAssessmentJob> needs { std.s
 /// operation back to observation. Recovery may never start a new effect.
 pub fn retry_legacy_merge_observation(
     path: str, job: MergeAssessmentJob,
-) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -195,7 +195,7 @@ pub fn retry_legacy_merge_observation(
 /// gate can be marked uncertain, and the journal stays available for audit.
 pub fn quarantine_legacy_merge(
     path: str, job: MergeAssessmentJob,
-) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -249,7 +249,7 @@ priv fn legacy_merge_receipts_in(
 
 pub fn legacy_merge_receipts(
     path: str, job: MergeAssessmentJob,
-) -> Vec<host_blood.missions.MergeReceipt> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) -> Vec<host_blood.missions.MergeReceipt> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -262,7 +262,7 @@ pub fn legacy_merge_receipts(
 
 pub fn legacy_accepted_proof(
     path: str, job: MergeAssessmentJob, project: str,
-) -> Option<host_blood.missions.MergeRepairProof> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) -> Option<host_blood.missions.MergeRepairProof> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -282,7 +282,7 @@ pub fn legacy_accepted_proof(
 
 pub fn legacy_begin_merge_effect(
     path: str, job: MergeAssessmentJob, effect: LegacyMergeEffect,
-) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if job.recovering { fail .Stale }
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
@@ -322,7 +322,7 @@ priv fn legacy_read_effect(
 
 pub fn legacy_outstanding_merge(
     path: str, job: MergeAssessmentJob,
-) -> Option<LegacyMergeEffect> needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) -> Option<LegacyMergeEffect> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -336,7 +336,7 @@ pub fn legacy_outstanding_merge(
 
 pub fn legacy_confirm_merge_effect(
     path: str, job: MergeAssessmentJob, pin: host_blood.missions.MergeReviewedProject, candidate: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -362,7 +362,7 @@ pub fn legacy_confirm_merge_effect(
 
 pub fn legacy_finish_merge(
     path: str, job: MergeAssessmentJob, failed_project: Option<str>, end: LegacyMergeEnd,
-) needs { std.sys.Fs, std.sys.Clock } fails { MergeAssessmentJournalError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { MergeAssessmentJournalError } {
     if job.claimed_version == 9223372036854775807i64 { fail .Stale }
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {

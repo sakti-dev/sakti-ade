@@ -436,7 +436,7 @@ priv fn onboarding_activity_ctx(ctx: RequestCtx) -> str needs { host_blood.proje
 }
 
 /// Resolve the Onboarding view first, then the shared Delivery Mission projection.
-priv fn mission_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn mission_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let mission_id = ctx.param("mission_id") ?? return iroh_error(404, "unknown_request")
     if onboarding_db() is .Some(onboarding) {
         let reply = provide {
@@ -455,14 +455,14 @@ priv fn mission_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys
     iroh_reply(200, found)
 }
 
-priv fn mission_git_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn mission_git_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let path = onboarding_db() ?? return iroh_error(503, "store_unavailable")
     provide { host_blood.projects.onboarding.MissionStore.Sqlite(path), host_blood.projects.SqliteStore(path) } {
         mission_git_ctx(ctx)
     }
 }
 
-priv fn activity_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn activity_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let path = onboarding_db() ?? return iroh_error(503, "store_unavailable")
     provide { host_blood.projects.onboarding.MissionStore.Sqlite(path) } {
         onboarding_activity_ctx(ctx)
@@ -541,6 +541,7 @@ priv struct DirtyCommitReply {
 priv fn onboarding_dirty_action(path: str, mission: str, input: OnboardingAction) -> Option<str> needs {
     host_blood.projects.onboarding.MissionStore, host_blood.projects.CheckoutResolver,
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } fails { host_blood.projects.onboarding.Error } {
     let proposal_id = input.proposal_id ?? fail .InvalidRequest
     let draft = host_blood.projects.onboarding.MissionStore.draft(mission)?
@@ -776,7 +777,8 @@ priv fn onboarding_tools() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
 priv fn execute_onboarding_script(path: str, scope: host_blood.contracts.RunScope, code: str) -> bool needs {
     host_blood.projects.onboarding.Store, host_blood.agents.Catalog,
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
-    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     let root = std.sys.Env.var("SAKTI_BLOOD_DATA_DIR") ?? return false
     let helper = std.sys.Env.var("SAKTI_BLOOD_CODEMODE_HELPER") ?? return false
@@ -822,6 +824,7 @@ priv fn onboarding_code_mode_catalog(
     host_blood.projects.onboarding.Store, host_blood.agents.Catalog,
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
     std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     provide {
         host_blood.projects.onboarding.MissionStore.Sqlite(path.clone()),
@@ -863,6 +866,7 @@ priv fn onboarding_code_mode_run(
     host_blood.projects.onboarding.Store, host_blood.agents.Catalog,
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
     std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     provide {
         host_blood.projects.onboarding.MissionStore.Sqlite(path.clone()),
@@ -905,6 +909,7 @@ priv layer OnboardingProviderCodeMode(
     host_blood.projects.onboarding.Store, host_blood.agents.Catalog,
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
     std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     fn catalog(grant: host_blood.contracts.TurnGrant) -> host_blood.toolkits.codemode.Catalog {
         onboarding_code_mode_catalog(
@@ -944,6 +949,7 @@ priv layer OnboardingObserver(
     host_blood.agents.Adapter,
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
     std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     fn check_continue(_request_id: str, checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
         if bound && checkpoint == host_blood.agents.runtime.CHECKPOINT_BEFORE_TOOL_CALL
@@ -1000,7 +1006,7 @@ priv layer OnboardingObserver(
 
 priv fn onboarding_tick(path: str, recover: bool) -> i32 needs {
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
-    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.os.Libc,
 } {
     if onboarding_db().is_none() { return 0 }
     provide { host_blood.projects.onboarding.Store.Sqlite(path) } {

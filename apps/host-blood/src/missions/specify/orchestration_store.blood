@@ -22,6 +22,7 @@ pub struct OrchestrationPreview {
 
 pub fn read_orchestration_preview(path: str, mission_id: str) -> Option<OrchestrationPreview> needs {
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } fails { sql.Error, StoreError } {
     store_require_existing(path)?
     let pair = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -89,7 +90,7 @@ priv fn orchestration_turn_review(
 
 priv fn orchestration_review(
     path: str, mission_id: str, turn_id: str, revision: u32,
-) -> Review needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, StoreError } {
+) -> Review needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, StoreError } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Review {

@@ -15,7 +15,7 @@ priv fn make_gc_scratch(label: str) -> str needs { std.sys.Env, std.sys.Fs, std.
 }
 
 test "gc_expired_layers keeps active, forked, and non-expired layers and prunes dead branches" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
         provide { sql.sqlite.Memory } {
             migrate_schema()?
             insert_base(WorkspaceBase {

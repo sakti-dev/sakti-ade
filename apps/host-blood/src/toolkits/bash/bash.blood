@@ -270,6 +270,7 @@ priv layer BashCapture.Saved(
     writer: view host_blood.toolkits.codemode.BashOutputWriter,
 ): BashCapture needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     fn append(bytes: [u8]) -> () fails { BashError } {
         host_blood.toolkits.codemode.BashOutputWriter.append(writer, bytes) catch { _ => fail .Unavailable }
@@ -330,6 +331,7 @@ priv fn saved_bash_owner(authorization: Authorization, call: SavedBashCall) -> h
 pub fn launch_saved_bash(authorization: Authorization, call: SavedBashCall) -> (str, Receipt) needs {
     Access, host_blood.toolkits.codemode.BashOutputStore, host_blood.toolkits.codemode.Cancellation,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } fails { BashError } {
     provide { BashOutputRead.Child } { lab_launch_saved_bash(authorization, call)? }
 }
@@ -338,6 +340,7 @@ priv fn lab_launch_saved_bash(authorization: Authorization, call: SavedBashCall)
     Access, BashOutputRead, host_blood.toolkits.codemode.BashOutputStore,
     host_blood.toolkits.codemode.Cancellation, std.sys.Process, std.sys.Fs, std.sys.Env,
     std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } fails { BashError } {
     let owner = saved_bash_owner(authorization, call)
     let writer = host_blood.toolkits.codemode.BashOutputStore.begin(owner, authorization.command) catch { _ => fail .Unavailable }
@@ -370,6 +373,7 @@ priv fn launch_saved_bash_after_stdout_read_failure(
 ) -> (str, Receipt) needs {
     Access, host_blood.toolkits.codemode.BashOutputStore, host_blood.toolkits.codemode.Cancellation,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } fails { BashError } {
     let reads = std.sync.Shared.new_mutex(0u64)
     defer std.sync.Shared.release_mutex(move reads)

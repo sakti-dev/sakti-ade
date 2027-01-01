@@ -490,7 +490,7 @@ test "dispatch: General fake ACP turn uses the parent selection and empty catalo
     let cell = dt_cell("normal")
     defer std.sync.Shared.release_mutex(move cell)
     let grant = dt_parent(.Captain, .Plan, "turn-1")
-    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let reply = dispatch("unused.sqlite3", grant, "{\"preset\":\"general\",\"task\":\"Answer via handoff\",\"handoff\":\"Use the facts\"}", 100u64)?
         match reply {
             .Completed { result_json } => {
@@ -521,7 +521,7 @@ test "dispatch: Explore fake ACP turn answers Code Mode with pinned read-only gr
     let cell = dt_cell("provider")
     defer std.sync.Shared.release_mutex(move cell)
     let grant = dt_parent(.LeaderSpecify, .Specify, "turn-1")
-    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let reply = dispatch("unused.sqlite3", grant, "{\"preset\":\"explore\",\"task\":\"Find the parser\",\"projects\":[\"alpha\"],\"provider\":\"vibe\",\"model\":\"override-model\"}", 100u64)?
         match reply {
             .Completed { result_json } => assert result_json.contains("\"summary\":\"tool-ok\""),
@@ -549,7 +549,7 @@ test "dispatch: background Explore returns receipt and runs through the scheduli
     let cell = dt_cell("normal")
     defer std.sync.Shared.release_mutex(move cell)
     let grant = dt_parent(.Captain, .Plan, "turn-1")
-    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let reply = dispatch("unused.sqlite3", grant, "{\"preset\":\"explore\",\"task\":\"Investigate\",\"projects\":[\"alpha\"],\"background\":true}", 100u64)?
         match reply {
             .Background { receipt_json, job } => {
@@ -579,7 +579,7 @@ test "dispatch: a duplicate background scheduler cannot settle the claimed attem
     let cell = dt_cell("normal")
     defer std.sync.Shared.release_mutex(move cell)
     let grant = dt_parent(.Captain, .Plan, "turn-1")
-    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let reply = dispatch("unused.sqlite3", grant, "{\"preset\":\"explore\",\"task\":\"Investigate\",\"background\":true}", 100u64)?
         let .Background { job, .. } = reply else { assert false; return }
         std.sync.Shared.with_mutex(cell) { mut state =>
@@ -601,7 +601,7 @@ test "dispatch: replay returns the stored result without another child turn" {
         state.replay = .Some("{\"worker_id\":\"child-1\",\"summary\":\"cached\"}".clone())
     }
     let grant = dt_parent(.Captain, .Plan, "turn-1")
-    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let reply = dispatch("unused.sqlite3", grant, "{\"preset\":\"general\",\"task\":\"replay\"}", 100u64)?
         match reply {
             .Replay { result_json } => assert result_json.contains("cached"),
@@ -618,7 +618,7 @@ test "dispatch: replay returns the stored result without another child turn" {
 test "dispatch: foreign parent, stale parent and cancellation are refused" {
     let cell = dt_cell("cancel")
     defer std.sync.Shared.release_mutex(move cell)
-    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { DtJournal(cell), DtHost(cell), DtAdapter(cell), DtAcp(cell), DtProvider(cell), std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let grant = dt_parent(.Captain, .Plan, "turn-1")
         std.sync.Shared.with_mutex(cell) { mut state => state.parent_current = false }
         assert dt_dispatch_fail_is(try { dispatch("unused.sqlite3", grant, "{\"preset\":\"general\",\"task\":\"x\"}", 1u64)? }, .ParentRevalidationFailed)

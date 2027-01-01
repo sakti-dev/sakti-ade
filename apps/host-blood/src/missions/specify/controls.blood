@@ -47,7 +47,7 @@ priv fn control_matches(receipt: ControlReceipt, mission_id: str, kind: str, pay
 /// already committed reply, records the durable cancel receipt, and marks the
 /// turn cancelled so late append, completion, or proposal publication from the
 /// cancelled turn is refused.
-pub fn cancel_turn(path: str, mission_id: str, request: host_blood.missions.lifecycle.CancelSpecifyRequest, ts_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+pub fn cancel_turn(path: str, mission_id: str, request: host_blood.missions.lifecycle.CancelSpecifyRequest, ts_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     if !valid_uuid(mission_id) || !valid_uuid(request.request_id) || !valid_uuid(request.turn_id) {
         fail StoreError.InvalidRequest
     }
@@ -131,7 +131,7 @@ pub fn cancel_turn(path: str, mission_id: str, request: host_blood.missions.life
 /// The revision number is the expected revision plus one and the request is
 /// durably replayed after a crash. A Build that already authorized the current
 /// revision freezes it: saving is refused and no revision or gate row changes.
-pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.lifecycle.SaveRevisionRequest, _ts_ms: u64) -> Review needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+pub fn save_revision(path: str, mission_id: str, request: host_blood.missions.lifecycle.SaveRevisionRequest, _ts_ms: u64) -> Review needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     if !valid_uuid(mission_id) || !valid_uuid(request.request_id) {
         fail StoreError.InvalidRequest
     }

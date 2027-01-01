@@ -13,7 +13,7 @@ namespace host_blood.projects
 /// `insert_project.sql` statement inside one immediate transaction so a
 /// repeated `common_dir` returns the already-registered project instead of a
 /// second row.
-pub layer SqliteStore(db_path: str): Store needs { std.sys.Fs, std.sys.Clock } {
+pub layer SqliteStore(db_path: str): Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
 
     fn list() -> Snapshot fails { ProjectError } {
         try { store_read_projects(db_path)? } catch { _ => fail .StoreUnavailable }
@@ -32,7 +32,7 @@ priv struct StoreProjectRow {
 }
 
 /// Read every project in insertion order, matching `list_projects.sql`.
-priv fn store_read_projects(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, ProjectError } {
+priv fn store_read_projects(path: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, ProjectError } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let rows = sql.query_as<StoreProjectRow>("SELECT project_id, name, root_path FROM projects ORDER BY rowid", [])?
@@ -50,7 +50,7 @@ priv fn store_read_projects(path: str) -> Snapshot needs { std.sys.Fs, std.sys.C
 
 /// Register `checkout` once: an existing `common_dir` wins over the requested
 /// `project_id`, `name`, and `root_path`.
-priv fn store_write_registration(path: str, checkout: Checkout, project_id: str) -> Registration needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, ProjectError } {
+priv fn store_write_registration(path: str, checkout: Checkout, project_id: str) -> Registration needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, ProjectError } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx_write(|mut tx: sql.Tx| -> Registration {

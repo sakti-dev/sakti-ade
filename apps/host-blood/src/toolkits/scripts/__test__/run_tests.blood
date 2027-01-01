@@ -139,13 +139,13 @@ priv fn run_command(script_id: str) -> RunnableScript {
     }
 }
 
-priv fn runs_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn runs_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(SCRIPT_RUN_SQLITE_SCHEMA)?
     }
 }
 
-priv fn runs_seed_lease(path: str, scope_key: str, script_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn runs_seed_lease(path: str, scope_key: str, script_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO blood_script_run_leases(scope_key,script_id,operation,run_id)

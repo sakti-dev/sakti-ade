@@ -68,6 +68,7 @@ pub enum PreviewError {
 /// validated Project pins. This is a read; no Build or Git effect follows.
 pub fn build_preview(db_path: str, data_dir: str, mission_id: str) -> BuildPreview needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { PreviewError } {
     build_preview_inner(db_path, data_dir, mission_id) catch {
         PreviewError.InvalidRequest => fail .InvalidRequest,
@@ -90,6 +91,7 @@ pub fn build_preview(db_path: str, data_dir: str, mission_id: str) -> BuildPrevi
 /// commits and diffs. A started Build refuses the read before Git work.
 pub fn specification_changes(db_path: str, data_dir: str, mission_id: str) -> SpecificationChanges needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { PreviewError } {
     specification_changes_inner(db_path, data_dir, mission_id) catch {
         PreviewError.InvalidRequest => fail .InvalidRequest,
@@ -211,6 +213,7 @@ const DOCUMENT_LIMIT: u64 = 64 * 1024
 
 pub fn build_preview_inner(db_path: str, data_dir: str, mission_id: str) -> BuildPreview needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, PreviewError } {
     let result = try {
         if !host_blood.missions.specify.valid_uuid(mission_id) {
@@ -274,6 +277,7 @@ pub fn build_preview_inner(db_path: str, data_dir: str, mission_id: str) -> Buil
 
 pub fn specification_changes_inner(db_path: str, data_dir: str, mission_id: str) -> SpecificationChanges needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, PreviewError } {
     let result = try {
         if !host_blood.missions.specify.valid_uuid(mission_id) {
@@ -331,7 +335,7 @@ priv fn store_exists(path: str) -> () needs { std.sys.Fs } fails { PreviewError 
     }
 }
 
-priv fn pv_read_gate(path: str, mission_id: str) -> Option<PreviewGate> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
+priv fn pv_read_gate(path: str, mission_id: str) -> Option<PreviewGate> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, PreviewError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let row = sql.query_opt<PreviewGateRow>(
@@ -354,7 +358,7 @@ priv fn pv_read_gate(path: str, mission_id: str) -> Option<PreviewGate> needs { 
     }
 }
 
-priv fn build_started(path: str, mission_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
+priv fn build_started(path: str, mission_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, PreviewError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let gate_build = sql.scalar_opt<str>(
@@ -375,7 +379,7 @@ priv fn build_started(path: str, mission_id: str) -> bool needs { std.sys.Fs, st
     }
 }
 
-priv fn orchestration_pending(path: str, mission_id: str, revision: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
+priv fn orchestration_pending(path: str, mission_id: str, revision: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, PreviewError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         if !host_blood.db.sql_table_exists("orchestration_submissions")? { return false }
@@ -389,6 +393,7 @@ priv fn orchestration_pending(path: str, mission_id: str, revision: u64) -> bool
 
 priv fn read_mission_projects(path: str, mission_id: str) -> Vec<PreviewProject> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, PreviewError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
     let loaded: Option<Vec<PreviewMissionProjectRow>> = try {
@@ -475,6 +480,7 @@ priv fn read_mission_projects(path: str, mission_id: str) -> Vec<PreviewProject>
 
 priv fn resolve_locations(db_path: str, projects: Vec<PreviewProject>) -> Vec<Location> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, PreviewError } {
     let locations: Vec<Location> = []
     for project in projects.view_of() {
@@ -502,7 +508,7 @@ priv fn read_specification(
     mission_id: str,
     revision: u64,
     projects: Vec<PreviewProject>,
- ) -> PreviewSpecification needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
+ ) -> PreviewSpecification needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, PreviewError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
     let row = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.query_opt<PreviewSpecificationRow>(
@@ -864,7 +870,7 @@ priv fn reviewed_check_snapshot(
     revision: u64,
     project_id: str,
     check: host_blood.missions.specify.VerificationCheck,
-) -> CheckSnapshot needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
+) -> CheckSnapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, PreviewError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         check_snapshot_query(mission_id, revision, project_id, check)?
@@ -943,6 +949,7 @@ pub fn check_data_dir(db_path: str) -> str needs { std.sys.Env } {
 
 priv fn approval_revision_raw(db_path: str, mission_id: str, revision: u64) -> str needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, PreviewError } {
     if !(std.sys.Fs.exists(db_path) ?? false) { fail PreviewError.StoreUnavailable }
     let raw = provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
@@ -965,6 +972,7 @@ pub fn approval_check_digest(
     expected_base: str,
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, PreviewError } {
     let result = try {
         let raw = approval_revision_raw(db_path.clone(), mission_id.clone(), revision)?
@@ -1023,7 +1031,7 @@ pub fn approval_check_digest(
 pub fn max_preview_blocker(
     db_path: str, mission_id: str, revision: u64, project_ids: Vec<str>,
     check: Option<host_blood.missions.specify.VerificationCheck>,
-) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock }
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random }
 fails { sql.Error, PreviewError } {
     let result = try {
         if project_ids.len() != 1u64 { return .Some("contract_freeze_single_project_required") }
@@ -1095,7 +1103,7 @@ pub fn approved_check_snapshot(
     revision: u64,
     project_id: str,
     specification: str,
-) -> Option<host_blood.missions.specify.VerificationCheckSnapshot> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<host_blood.missions.specify.VerificationCheckSnapshot> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let .Some(check) = specification_verification_check(specification) else { return .None }
     if check.source == "pinned_base" || check.source.is_empty() {
         return .None
@@ -1128,7 +1136,7 @@ pub fn approved_check_snapshot(
     result
 }
 
-priv fn build_has_project_at(db_path: str, build_id: str, project_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn build_has_project_at(db_path: str, build_id: str, project_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(db_path) ?? false) { return false }
     try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
@@ -1173,6 +1181,7 @@ pub fn reviewed_check_digest(
     locations: Vec<Location>,
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, PreviewError } {
     let result = try {
         let .Some(check) = spec.content.verification_check.clone() else { return .None }
@@ -1322,6 +1331,7 @@ priv fn reviewed_changes(
     reviewed_revision: Option<u64>,
 ) -> (Map<str, str>, Vec<SpecificationChange>) needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, PreviewError } {
     let pins: Map<str, str> = Map.new()
     let changes: Vec<SpecificationChange> = []
@@ -1386,6 +1396,7 @@ priv fn reviewed_changes(
 
 priv fn location_of_for_project(db_path: str, project_id: str) -> Location needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, PreviewError } {
     if !(std.sys.Fs.exists(db_path) ?? false) { fail PreviewError.StoreUnavailable }
     let root_opt = provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
@@ -1398,7 +1409,7 @@ priv fn location_of_for_project(db_path: str, project_id: str) -> Location needs
     location_of(root_path)?
 }
 
-priv fn approved_revision(path: str, mission_id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, PreviewError } {
+priv fn approved_revision(path: str, mission_id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, PreviewError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
     let row = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.query_opt<PreviewApprovedRevisionRow>(
@@ -1415,6 +1426,7 @@ priv fn approved_revision(path: str, mission_id: str) -> Option<u64> needs { std
 
 priv fn approved_documents(path: str, mission_id: str, revision: u64) -> Map<str, Vec<Document>> needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, PreviewError } {
     let projects = Map.new<str, Vec<Document>>()
     if !(std.sys.Fs.exists(path) ?? false) { fail PreviewError.StoreUnavailable }
@@ -1527,6 +1539,7 @@ priv fn include_verification_check(
     mut documents: Vec<Document>,
 ) -> () needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, PreviewError } {
     if documents.is_empty() { return () }
     if !(std.sys.Fs.exists(db_path) ?? false) { fail PreviewError.StoreUnavailable }

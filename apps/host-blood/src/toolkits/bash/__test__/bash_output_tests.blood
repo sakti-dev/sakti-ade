@@ -39,7 +39,7 @@ priv fn bo_write_private(path: str, text: str) needs { std.sys.Fs, std.os.Libc }
     std.sys.Fs.close_quiet(move fd)
 }
 
-priv fn bo_exec(path: str, query: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn bo_exec(path: str, query: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }

@@ -39,7 +39,7 @@ priv layer LlCodeDbAccess: host_blood.toolkits.codemode.CodeDbAccess {
     }
 }
 
-priv fn llt_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn llt_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
         let _ = sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
@@ -136,14 +136,14 @@ priv fn llt_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Erro
     }
 }
 
-priv fn llt_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn llt_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(statement)?
         ()
     }
 }
 
-priv fn llt_count(path: str, statement: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn llt_count(path: str, statement: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         let .Some(number) = value else { return 0u64 }
@@ -151,7 +151,7 @@ priv fn llt_count(path: str, statement: str) -> u64 needs { std.sys.Fs, std.sys.
     }
 }
 
-priv fn llt_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn llt_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<str> = sql.scalar_opt<str>(statement, [])?
         value ?? "".clone()
@@ -170,6 +170,7 @@ priv fn llt_call(
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Env,
+    std.sys.Random,
 } {
     provide {
         LeaderCoordinationTools(path.clone(), mission_id.clone(), build_id.clone()),
@@ -424,7 +425,7 @@ priv layer LlProjectNames: host_blood.toolkits.workspace.ProjectNames {
     }
 }
 
-priv layer LlDraftAdmission(path: str): host_blood.toolkits.codemode.ApprovalAdmission needs { std.sys.Fs, std.sys.Clock } {
+priv layer LlDraftAdmission(path: str): host_blood.toolkits.codemode.ApprovalAdmission needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn wait(request: host_blood.toolkits.codemode.ApprovalWait)
         -> host_blood.toolkits.codemode.ApprovalResolution fails { host_blood.toolkits.codemode.ApprovalError } {
         assert request.lease.mode is .AskForApproval

@@ -31,14 +31,14 @@ CREATE TABLE chat_stream_events (
 );
 """
 
-priv fn ws_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ws_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(WS_HOST_SCHEMA)?
         let _ = sql.exec_script(SLICES_SQLITE_SCHEMA)?
     }
 }
 
-priv fn ws_seed_build(path: str, mission_id: str, build_id: str, revision: u64) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ws_seed_build(path: str, mission_id: str, build_id: str, revision: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO build_authorizations(build_id,mission_id,revision) VALUES(?,?,?)",
@@ -68,25 +68,25 @@ priv fn ws_auth(mission_id: str, build_id: str) -> host_blood.missions.build.Aut
     }
 }
 
-priv fn ws_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ws_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
     }
 }
 
-priv fn ws_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ws_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
 }
 
-priv fn ws_view(path: str, build_id: str, after_seq: u64, limit: u64) -> Option<View> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn ws_view(path: str, build_id: str, after_seq: u64, limit: u64) -> Option<View> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     provide { Slices.Sqlite(path) } { Slices.view(build_id, after_seq, limit)? }
 }
 
 test "materialization is idempotent and only one of two attempts wins the claim" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("work-slice-claim")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -156,7 +156,7 @@ test "materialization is idempotent and only one of two attempts wins the claim"
 }
 
 test "the result and its activity commit together and a stale attempt cannot replace them" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("work-slice-result")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -253,7 +253,7 @@ test "the result and its activity commit together and a stale attempt cannot rep
 }
 
 test "recovery interrupts a running attempt once, keeps its identity, and leaves queued work for the selector" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("work-slice-recover")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

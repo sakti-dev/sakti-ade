@@ -95,6 +95,7 @@ pub layer Worker.Host(config: RunConfig): Worker needs {
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn run(claim: host_blood.missions.work_slices.Claim) -> host_blood.missions.work_slices.Outcome {
         match worker_run(config, claim) {
@@ -126,6 +127,7 @@ priv fn worker_run(config: RunConfig, claim: host_blood.missions.work_slices.Cla
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    std.sys.Random,
 } {
     if config.use_layered_workspace {
         let .Some(store_root) = config.store_root.clone() else { return .Err(.WorktreeUnavailable) }
@@ -160,6 +162,7 @@ priv fn prepare_layered(
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    std.sys.Random,
 } {
     match try worker_scope(claim.clone()) {
         .Ok(_) => (),
@@ -192,6 +195,7 @@ priv fn capture_layered_result(
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    std.sys.Random,
 } {
     let runtime = host_blood.projects.layer_runtime_for_root(store_root)
     let captured: Option<workspace_layer.ResultDiff> = try {
@@ -212,7 +216,7 @@ priv fn capture_layered_result(
     }
 }
 
-priv fn retire_layered_attempt(store_root: str, attempt_id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn retire_layered_attempt(store_root: str, attempt_id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let runtime = host_blood.projects.layer_runtime_for_root(store_root.clone())
     let _: Option<()> = try {
         provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
@@ -314,6 +318,7 @@ priv fn run_turn(config: RunConfig, claim: host_blood.missions.work_slices.Claim
     host_blood.toolkits.codemode.Cancellation,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     let scope = host_blood.contracts.RunScope {
         mission_id: claim.build.mission_id.clone(),
@@ -362,6 +367,7 @@ priv fn run_graph_exchanges(
 ) -> Result<(), RunError> needs {
     host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode,
     host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let original = host_blood.contracts.Exchange { user_text: "", assistant_text: "" }
     let recent: Vec<host_blood.contracts.Exchange> = []
@@ -476,6 +482,7 @@ priv layer WorkerTurnObserver(
     host_blood.toolkits.codemode.Cancellation,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn check_continue(
         _request_id: str,
@@ -561,6 +568,7 @@ priv fn worker_exchange(
 ) -> Result<str, RunError> needs {
     host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode,
     host_blood.toolkits.codemode.Cancellation, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let scope = host_blood.contracts.RunScope {
         mission_id: claim.build.mission_id.clone(), attempt_id: claim.attempt_id.clone(),

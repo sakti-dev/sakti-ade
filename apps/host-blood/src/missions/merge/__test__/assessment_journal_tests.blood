@@ -100,7 +100,7 @@ priv fn maj_evidence_json() -> str {
     })
 }
 
-priv fn maj_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn maj_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
@@ -108,13 +108,13 @@ priv fn maj_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } 
 
 priv fn maj_exec_params(
     path: str, statement: str, params: [sql.Val],
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn maj_int_text(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn maj_int_text(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { return -1i64 }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let found: Option<i64> = sql.scalar_opt<i64>(statement, [])?
@@ -122,7 +122,7 @@ priv fn maj_int_text(path: str, statement: str) -> i64 needs { std.sys.Fs, std.s
     }
 }
 
-priv fn maj_text_value(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn maj_text_value(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { return .None }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let found: Option<str> = sql.scalar_opt<str>(statement, [])?
@@ -130,7 +130,7 @@ priv fn maj_text_value(path: str, statement: str) -> Option<str> needs { std.sys
     }
 }
 
-priv fn maj_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn maj_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(MAJ_SCHEMA)?
     let leader = maj_leader()

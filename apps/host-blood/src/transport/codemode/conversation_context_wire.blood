@@ -1015,7 +1015,7 @@ priv fn ctx_worker_operations_page(rows: Vec<CtxWorkerOperationRow>) -> ContextW
 priv fn ctx_handle_ctx(
     action: str,
     ctx: RequestCtx,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let db_path = ctx_db_path() ?? return .Some(iroh_error(503, "context_unavailable"))
     if !(std.sys.Fs.exists(db_path) ?? false) {
         return .Some(iroh_error(503, "context_unavailable"))

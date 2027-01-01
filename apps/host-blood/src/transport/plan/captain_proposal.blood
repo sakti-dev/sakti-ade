@@ -15,6 +15,7 @@ priv layer CaptainProposalTools(
     host_blood.toolkits.codemode.ToolDispatcher,
     host_blood.captain.Store, host_blood.projects.CheckoutResolver,
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,

@@ -21,6 +21,7 @@ priv fn gct_rows(query: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fai
 
 priv layer GraphChatFakeAcp(path: str, owner: GraphChatOwner, next_id: str): host_blood.agents.Adapter needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let sent: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
 

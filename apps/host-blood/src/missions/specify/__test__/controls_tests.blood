@@ -167,17 +167,17 @@ CREATE TABLE specify_verification_check_snapshots(
 );
 """
 
-priv fn ct_create(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ct_create(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(CT_SCHEMA)?
     }
 }
 
-priv fn ct_seed_mission(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ct_seed_mission(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     ct_seed_named_mission(path, CT_MISSION, "p-ct", "o-ct", "conversation-ct")?
 }
 
-priv fn ct_seed_named_mission(path: str, mission_id: str, proposal_id: str, origin_id: str, conversation: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ct_seed_named_mission(path: str, mission_id: str, proposal_id: str, origin_id: str, conversation: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec("INSERT INTO mission_proposals (proposal_id, origin_id, current_revision) VALUES (?, ?, 1)", [
             sql.text(proposal_id.clone()),
@@ -198,20 +198,20 @@ priv fn ct_seed_named_mission(path: str, mission_id: str, proposal_id: str, orig
     }
 }
 
-priv fn ct_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ct_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
     }
 }
 
-priv fn ct_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ct_query_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
 }
 
-priv fn ct_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ct_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
@@ -231,13 +231,13 @@ priv fn ct_proposal(markdown: str) -> Proposal {
     }
 }
 
-priv fn ct_start(path: str, request_id: str, turn_id: str, text: str, revision: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError } {
+priv fn ct_start(path: str, request_id: str, turn_id: str, text: str, revision: u64) -> AcceptOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random } fails { StoreError } {
     provide { Store.Sqlite(path) } {
         Store.start(CT_MISSION, request_id, turn_id, text, "{}", revision, 1_700_000_000_000)?
     }
 }
 
-priv fn ct_publish_revision(path: str) -> Review needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { StoreError } {
+priv fn ct_publish_revision(path: str) -> Review needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random } fails { StoreError } {
     let _ = ct_start(path, CT_REQUEST_1, CT_TURN_1, "draft", 0)?
     let _ = provide { Store.Sqlite(path) } { Store.claim(CT_MISSION, CT_TURN_1)? }
     let _ = provide { Store.Sqlite(path) } { Store.propose(CT_MISSION, CT_TURN_1, ct_proposal("Revision one"), 10)? }
@@ -248,7 +248,7 @@ priv fn ct_publish_revision(path: str) -> Review needs { std.sys.Fs, std.sys.Clo
 }
 
 test "cancelling a running turn drops its staged proposal, keeps partial text, and fences late publish" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("specify-controls-cancel")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -324,7 +324,7 @@ test "cancelling a running turn drops its staged proposal, keeps partial text, a
 }
 
 test "saving a revision replays its reply, validates input, freezes after Build authorization, and makes an old approval stale" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("specify-controls-save")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -551,7 +551,7 @@ test "Build recovery requires the current failed Build and never revises, retrie
 }
 
 test "plain save inherits references and verification snapshots atomically and replays" {
-    provide { std.sys.SystemEnv } {
+    provide { std.sys.SystemEnv, std.sys.Random.Live } {
         let host_path = std.sys.Env.var("PATH") ?? ""
         provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
         std.sys.Env.Test.set("PATH", host_path.clone())
@@ -899,7 +899,7 @@ test "plain save inherits references and verification snapshots atomically and r
 }
 
 test "plain and referenced saves refuse a first uncaptured Mission-worktree check without writes" {
-    provide { std.sys.SystemEnv } {
+    provide { std.sys.SystemEnv, std.sys.Random.Live } {
         let host_path = std.sys.Env.var("PATH") ?? ""
         provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
         std.sys.Env.Test.set("PATH", host_path.clone())
@@ -967,7 +967,7 @@ test "plain and referenced saves refuse a first uncaptured Mission-worktree chec
 }
 
 test "canonical editor save preserves appendix, inherited deliverables, and legacy replay" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("specify-editor-plain")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -1091,7 +1091,7 @@ test "canonical editor save preserves appendix, inherited deliverables, and lega
 }
 
 test "canonical editor save keeps omitted deliverables distinct from explicit empty" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("specify-editor-omitted")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -1171,7 +1171,7 @@ priv fn ec_git_ok(where: str, args: Vec<str>) needs { std.sys.Process } fails { 
 }
 
 test "Leader promotion captures an explicit mission worktree check and rolls back a failed capture" {
-    provide { std.sys.SystemEnv } {
+    provide { std.sys.SystemEnv, std.sys.Random.Live } {
         let host_path = std.sys.Env.var("PATH") ?? ""
         provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess } {
             std.sys.Env.Test.set("PATH", host_path.clone())

@@ -110,7 +110,7 @@ priv struct CodemodeApprovalLeaseRow {
 priv fn codemode_approval_is_leader_ticket(
     path: str,
     approval_id: str,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     let found = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -184,6 +184,7 @@ priv fn codemode_approval_route_ctx(
     ctx: RequestCtx,
 ) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let approval_id = ctx.param("approval_id") ?? return .None
     let text = ctx.body
@@ -241,6 +242,7 @@ priv fn codemode_approval_route(
     text: str,
 ) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let approval_id = match_single_param(route.path, "/v1/codemode/approvals/", "") ?? return .None
     if route.method != "POST" { return .Some(iroh_error(405u16, "method_not_allowed")) }
@@ -256,6 +258,7 @@ priv fn codemode_approval_route(
 
 priv fn codemode_approval_dispatch(request: [u8]) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let text = std.text.from_utf8_slice(request) ?? return .None
     let route = std.json.decode<IrohRoute>(text) ?? return .None

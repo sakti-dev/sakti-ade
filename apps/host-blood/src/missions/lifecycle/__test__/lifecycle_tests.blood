@@ -118,7 +118,7 @@ CREATE TABLE blood_merge_operations (
 );
 """
 
-priv fn lt_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lt_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(LC_FIXTURE_SCHEMA)?
         sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
@@ -127,7 +127,7 @@ priv fn lt_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails {
     }
 }
 
-priv fn lt_seed_mission(path: str, multi: bool) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lt_seed_mission(path: str, multi: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO mission_approvals(mission_id,proposal_id,revision,conversation_id,brief_json,selection_json)
@@ -168,7 +168,7 @@ priv fn lt_seed_pin(
     project_id: str,
     base: str,
     tip: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO blood_multi_pins(build_id,ordinal,project_id,target_branch,base_commit,tip_commit)
@@ -193,7 +193,7 @@ priv fn lt_seed_slice(
     attempt_id: Option<str>,
     base: Option<str>,
     error_code: Option<str>,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let attempt = match attempt_id {
         .Some(value) => sql.text(value),
         .None => sql.Val.Null,
@@ -232,7 +232,7 @@ priv fn lt_seed_attempt(
     attempt_id: str,
     slice_id: str,
     state: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let ended = match state {
         "active" => sql.Val.Null,
         _ => sql.Val.Int(10),
@@ -258,7 +258,7 @@ priv fn lt_seed_control(
     slice_id: str,
     intent: Option<str>,
     generation: i64,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let intent_value = match intent {
         .Some(value) => sql.text(value),
         .None => sql.Val.Null,
@@ -280,20 +280,20 @@ priv fn lt_seed_control(
     }
 }
 
-priv fn lt_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lt_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
 }
 
-priv fn lt_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lt_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<str> = sql.scalar_opt<str>(statement, [])?
         value
     }
 }
 
-priv fn lt_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lt_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64

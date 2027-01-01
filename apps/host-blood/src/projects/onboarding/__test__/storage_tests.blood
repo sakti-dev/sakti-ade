@@ -61,7 +61,7 @@ priv const STORAGE_RUST_DOCUMENT: str = "{\"permission_mode\":\"full_access\",\"
 priv const STORAGE_RUST_NOTES: str = "- Captain: grilling\n- Specify: openspec\n- Verify: code-review\n"
 
 /// Create an empty Host-schema database at `path`, exactly as the migration does.
-priv fn storage_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn storage_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(STORAGE_HOST_SCHEMA)?
         sql.exec_script(ONBOARDING_SQLITE_SCHEMA)?
@@ -69,7 +69,7 @@ priv fn storage_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fa
 }
 
 /// Seed one registered Project, the way the registry's own writes do.
-priv fn storage_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn storage_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
             sql.text(project_id),
@@ -81,7 +81,7 @@ priv fn storage_seed_project(path: str, project_id: str, name: str) needs { std.
 }
 
 /// Seed one Rust-created Onboarding Mission for `project_id`.
-priv fn storage_seed_rust_mission(path: str, project_id: str, mission_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn storage_seed_rust_mission(path: str, project_id: str, mission_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec("INSERT INTO onboarding_missions (mission_id, project_id) VALUES (?, ?)", [
             sql.text(mission_id), sql.text(project_id),
@@ -92,14 +92,14 @@ priv fn storage_seed_rust_mission(path: str, project_id: str, mission_id: str) n
     }
 }
 
-priv fn storage_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn storage_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
     }
 }
 
-priv fn storage_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn storage_query_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<str> = sql.scalar_opt<str>(statement, [])?
         value ?? ""
@@ -107,12 +107,12 @@ priv fn storage_query_text(path: str, statement: str) -> str needs { std.sys.Fs,
 }
 
 /// The stored phase for the fixture Mission.
-priv fn storage_phase(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn storage_phase(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     storage_query_text(path, "SELECT phase FROM blood_onboarding_managed WHERE mission_id = '$STORAGE_MISSION'")?
 }
 
 /// The stored completion JSON, or an empty string when there is none.
-priv fn storage_completion(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn storage_completion(path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     storage_query_text(path, "SELECT coalesce(completion_json, '') FROM blood_onboarding_managed WHERE mission_id = '$STORAGE_MISSION'")?
 }
 
@@ -186,7 +186,7 @@ priv fn storage_completed_turn(mission_id: str, attempt_id: str) needs { Store }
 }
 
 /// Confirm one saved review the way the coordinator does.
-priv fn storage_confirm(path: str, review: DraftReview) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn storage_confirm(path: str, review: DraftReview) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     save_confirmation(path, ApprovedReview {
         review: review.clone(),
         confirmed_proposal_id: review.key.proposal_id.clone(),
@@ -198,7 +198,7 @@ priv fn storage_confirm(path: str, review: DraftReview) needs { std.sys.Fs, std.
 // ---------------------------------------------------------------------------------------------
 
 test "prepare creates one durable Mission for a Project and reopens it on a new connection" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-prepare")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -234,7 +234,7 @@ test "prepare creates one durable Mission for a Project and reopens it on a new 
 }
 
 test "prepare adopts a Rust Mission and keeps its workflow, phase, and permission" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-adopt")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -259,7 +259,7 @@ test "prepare adopts a Rust Mission and keeps its workflow, phase, and permissio
 }
 
 test "prepare refuses an unregistered Project without writing a Mission" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-unknown")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -281,7 +281,7 @@ test "prepare refuses an unregistered Project without writing a Mission" {
 // ---------------------------------------------------------------------------------------------
 
 test "the Host-owned draft is saved once and read back after reopen" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-draft")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -313,7 +313,7 @@ test "the Host-owned draft is saved once and read back after reopen" {
 }
 
 test "stage_review rejects a stale attempt and saves the exact review" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-stage")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -369,7 +369,7 @@ test "stage_review rejects a stale attempt and saves the exact review" {
 }
 
 test "record_completion refuses an unconfirmed review and replays the applied commit" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-complete")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -436,7 +436,7 @@ test "record_completion refuses an unconfirmed review and replays the applied co
 }
 
 test "a Git apply that outran SQLite recovers its commit and records it once" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-gap")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -475,7 +475,7 @@ test "a Git apply that outran SQLite recovers its commit and records it once" {
 // ---------------------------------------------------------------------------------------------
 
 test "transcript changes and their journal events commit together" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-journal")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -520,7 +520,7 @@ test "transcript changes and their journal events commit together" {
 }
 
 test "restart recovery interrupts the active attempt and keeps committed text" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("sakti-onboarding-recover")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

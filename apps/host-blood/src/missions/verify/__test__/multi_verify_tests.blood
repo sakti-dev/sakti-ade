@@ -401,7 +401,7 @@ CREATE TABLE specify_verification_check_snapshots (
 );
 """
 
-priv fn mv_seed_check_db(path: str, base: str, text: str, saved_digest: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mv_seed_check_db(path: str, base: str, text: str, saved_digest: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(MV_CHECK_SCHEMA)?
         let blob: Vec<u8> = std.bytes.of_str(text.clone())

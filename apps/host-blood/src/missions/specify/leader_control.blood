@@ -104,7 +104,7 @@ priv fn lc_u64(rows: sql.Rows, ordinal: u64, column: u64) -> Option<u64> {
 }
 
 /// True when no terminal tool was already accepted for this turn.
-pub fn leader_terminal_gate_open(path: str, turn_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn leader_terminal_gate_open(path: str, turn_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return true }
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -127,6 +127,7 @@ pub fn leader_terminal_gate_open(path: str, turn_id: str) -> bool needs { std.sy
 /// Record one accepted terminal tool for this turn.
 pub fn leader_terminal_gate_mark(path: str, turn_id: str, tool: str, ts_ms: u64) -> bool needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let changed = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -183,7 +184,7 @@ priv fn lc_rework_current_tx(tx: sql.Tx, mission_id: str, turn_id: str) -> bool 
                 std.json.encode(approved) == std.json.encode(turn_sel)
     }
 
-pub fn leader_rework_current(path: str, mission_id: str, turn_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn leader_rework_current(path: str, mission_id: str, turn_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return false }
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -713,7 +714,7 @@ priv fn lc_stage_launch(
     launch_json: str,
     freeze_json: Option<str>,
     ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let inserted = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> bool {
@@ -777,7 +778,7 @@ pub fn orchestration_launch(
     turn_id: str,
     args_json: str,
     ts_ms: u64,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random } {
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
         return .Err("leader_state_unavailable".clone())
     }
@@ -918,6 +919,7 @@ pub fn orchestration_freeze(
 ) -> Result<str, str> needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
     host_blood.projects.onboarding.Review,
+    std.sys.Random,
 } {
     let args = match try std.json.decode<LeaderControlFreezeArgs>(args_json) {
         .Ok(value) => value,
@@ -935,7 +937,7 @@ pub fn build_retry_preparation(
     turn_id: str,
     args_json: str,
     ts_ms: u64,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !lc_empty_args(args_json) { return .Err("invalid_arguments".clone()) }
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) {
         return .Err("leader_state_unavailable".clone())
@@ -1011,7 +1013,7 @@ priv fn lc_validate_rework_graph(
     mission_id: str,
     turn_id: str,
     slices: Vec<LeaderControlSlice>,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if slices.is_empty() || slices.len() > 512u64 { return .Err("invalid_rework".clone()) }
     let raw = std.json.encode(slices.clone())
     if raw.len() > 524_288u64 { return .Err("invalid_rework".clone()) }
@@ -1149,7 +1151,7 @@ priv fn lc_stage_rework(
     outcome: str,
     payload_json: Option<str>,
     ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> bool {
@@ -1200,7 +1202,7 @@ pub fn work_slice_propose_rework(
     turn_id: str,
     args_json: str,
     ts_ms: u64,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let args = match try std.json.decode<LeaderControlReworkArgs>(args_json) {
         .Ok(value) => value,
         .Err(_) => return .Err("invalid_rework".clone()),
@@ -1248,7 +1250,7 @@ pub fn work_slice_report_scope_hold(
     turn_id: str,
     args_json: str,
     ts_ms: u64,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !lc_empty_args(args_json) { return .Err("invalid_arguments".clone()) }
     if !leader_rework_current(db_path.clone(), mission_id.clone(), turn_id.clone()) {
         return .Err("no_rework_grant".clone())
@@ -1286,7 +1288,7 @@ pub fn verify_request_evidence(
     turn_id: str,
     args_json: str,
     ts_ms: u64,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let args = match try std.json.decode<LeaderControlEvidenceArgs>(args_json) {
         .Ok(value) => value,
         .Err(_) => return .Err("invalid_evidence_request".clone()),

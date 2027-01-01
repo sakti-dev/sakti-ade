@@ -51,7 +51,7 @@ priv const CKT_SLICE: str = "slice-1"
 priv const CKT_PROJECT: str = "project"
 priv const CKT_ATTEMPT: str = "33333333-3333-4333-8333-333333333333"
 
-priv fn cktest_seed(path: str, repo: str, base: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cktest_seed(path: str, repo: str, base: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script("CREATE TABLE projects(project_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, root_path TEXT NOT NULL, common_dir TEXT UNIQUE NOT NULL);")?
         sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
@@ -111,7 +111,7 @@ priv fn cktest_seed(path: str, repo: str, base: str) needs { std.sys.Fs, std.sys
     }
 }
 
-priv fn cktest_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cktest_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
         ()
@@ -145,6 +145,7 @@ priv fn cktest_seal(db: str, run: CoordinationRun) -> Result<str, CheckpointErro
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     try {
         let value = seal_checkpoint(db, run, 10u64)?

@@ -138,7 +138,7 @@ priv fn ca_approval_state_tx(
     path: str,
     proposal_id: str,
     request: CanonicalApprovalRequest,
-) -> (MissionProposal, Option<DeliveryMission>) needs { std.sys.Fs, std.sys.Clock, sql.Db } fails {
+) -> (MissionProposal, Option<DeliveryMission>) needs { std.sys.Fs, std.sys.Clock, sql.Db, std.sys.Random } fails {
     sql.Error,
     CanonicalApprovalError,
 } {
@@ -200,7 +200,7 @@ priv fn ca_approval_state_at(
     path: str,
     proposal_id: str,
     request: CanonicalApprovalRequest,
-) -> (MissionProposal, Option<DeliveryMission>) needs { std.sys.Fs, std.sys.Clock } fails {
+) -> (MissionProposal, Option<DeliveryMission>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails {
     sql.Error,
     CanonicalApprovalError,
 } {
@@ -225,6 +225,7 @@ priv fn ca_preflight(
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Process,
+    std.sys.Random,
 } fails { CanonicalApprovalError } {
     let found_turn = host_blood.captain.Store.find(proposal.origin_request_id.clone()) catch {
         _ => fail .StoreUnavailable,

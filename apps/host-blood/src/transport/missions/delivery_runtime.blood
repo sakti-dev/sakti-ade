@@ -38,7 +38,8 @@ priv fn delivery_tick(path: str, recover: bool) -> i32 needs {
 }
 
 priv fn delivery_work_slice_request_ctx(path: str, ctx: RequestCtx) -> str needs {
-    host_blood.missions.build.Builds, host_blood.missions.work_slices.Slices, std.sys.Fs, std.sys.Clock
+    host_blood.missions.build.Builds, host_blood.missions.work_slices.Slices, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let mission = ctx.param("mission_id") ?? return iroh_error(404, "unknown_request")
     let saved = host_blood.missions.build.Builds.current(mission) catch {
@@ -53,7 +54,7 @@ priv fn delivery_work_slice_request_ctx(path: str, ctx: RequestCtx) -> str needs
     work_slice_snapshot_wire(build.build_id, integrated)
 }
 
-priv fn delivery_request_ctx(action: str, ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn delivery_request_ctx(action: str, ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !delivery_enabled() { return iroh_error(503, "store_unavailable") }
     let path = build_db() ?? return iroh_error(503, "store_unavailable")
     let mission = ctx.param("mission_id") ?? return iroh_error(404, "unknown_request")
@@ -87,7 +88,7 @@ priv struct VerifyRetryAck {
     pub request_id: str,
 }
 
-priv fn retry_verify_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn retry_verify_request_ctx(ctx: RequestCtx) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !delivery_enabled() { return iroh_error(503, "store_unavailable") }
     let mission = ctx.param("mission_id") ?? return iroh_error(400, "invalid_request")
     if !host_blood.missions.specify.valid_uuid(mission) {

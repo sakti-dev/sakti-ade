@@ -12,7 +12,7 @@ pub fn load_conversation_store(
     path: str,
     scope: OverflowScope,
     conversation_id: str,
-) -> Vec<StoreEntry> needs { std.sys.Fs, std.sys.Clock } fails { DurabilityError } {
+) -> Vec<StoreEntry> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DurabilityError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let rows = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

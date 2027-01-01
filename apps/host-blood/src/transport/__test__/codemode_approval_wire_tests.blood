@@ -66,13 +66,13 @@ CREATE TABLE IF NOT EXISTS conversation_tool_calls (
 ) STRICT;
 """
 
-priv fn cw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cw_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn cw_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cw_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, params)?
     }
@@ -82,7 +82,7 @@ priv fn cw_seed_run(
     path: str,
     script_id: str,
     turn_id: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     cw_exec_params(
         path,
         "INSERT INTO codemode_runs(script_id,scope,conversation_id,turn_id,ordinal,code,line_count,status,started_ms)
@@ -151,6 +151,7 @@ priv fn cw_ticket(lease_id: str, action: host_blood.toolkits.codemode.ApprovalAc
 
 priv fn cw_dispatch(method: str, path: str, body_json: str) -> Option<str> needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let bytes = cw_request(method, path, body_json)
     codemode_approval_dispatch(bytes.view_of())
@@ -158,6 +159,7 @@ priv fn cw_dispatch(method: str, path: str, body_json: str) -> Option<str> needs
 
 priv fn cw_reply(method: str, path: str, body_json: str) -> str needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     cw_dispatch(method, path, body_json) ?? assert false
 }
@@ -399,7 +401,7 @@ priv fn cw_seed_leader(
     path: str,
     tree_root: str,
     directory_id: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     cw_exec(path, CW_LEADER_SCHEMA)?
     cw_exec_params(
         path,
@@ -506,7 +508,7 @@ priv fn cw_leader_binding(
     }
 }
 
-priv fn cw_scalar(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn cw_scalar(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?

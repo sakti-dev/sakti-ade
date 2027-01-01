@@ -19,6 +19,7 @@ pub layer DurableRuntime(program: str, path: str, kind: OverflowScope): Runtime 
 
 pub layer ContextToolDispatcher(path: str, operation: str): ToolDispatcher needs {
     ToolDispatcher, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: ToolCall) -> ToolReply {
         let entry = host_blood.conversations.start_context_tool(
@@ -76,7 +77,7 @@ pub fn execute_durable(
 
 priv fn finish_durable_error(
     path: str, owner: DurableRunOwner, error: RuntimeError, started_ms: u64,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { RuntimeError } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { RuntimeError } {
     let status = match error {
         .TimedOut => DurableRunStatus.TimedOut,
         .Cancelled => DurableRunStatus.Aborted,

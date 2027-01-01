@@ -56,7 +56,7 @@ priv struct LcWorkerItem {
 /// scheduler first, legacy compatibility second), review state and Merge
 /// state in one read transaction. Persisted blockers win over later stale
 /// rows, and the earliest actionable phase wins over downstream leftovers.
-pub fn snapshot(path: str, mission_id: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+pub fn snapshot(path: str, mission_id: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     if !host_blood.missions.specify.valid_uuid(mission_id) {
         fail .InvalidRequest
     }
@@ -78,7 +78,7 @@ pub fn snapshot(path: str, mission_id: str) -> Snapshot needs { std.sys.Fs, std.
 /// be null while queued, so the recorded attempt and worktree cannot be
 /// re-dispatched without changing the shared schema. Callers answer
 /// `legacy_resume_unsupported` instead of silently completing the request.
-pub fn legacy_resume_blocked(path: str, mission_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn legacy_resume_blocked(path: str, mission_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !host_blood.missions.specify.valid_uuid(mission_id) {
         return false
     }
@@ -113,7 +113,7 @@ pub fn resume_all(
     mission_id: str,
     request: ResumeRequest,
     ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { host_blood.missions.delivery.Error } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     if !host_blood.missions.specify.valid_uuid(mission_id)
         || !host_blood.missions.specify.valid_uuid(request.request_id)
     {
@@ -133,7 +133,7 @@ pub fn resume_all(
 
 // --- Snapshot projection ----------------------------------------------------
 
-priv fn lc_snapshot(path: str, mission_id: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+priv fn lc_snapshot(path: str, mission_id: str) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail host_blood.missions.delivery.Error.StoreUnavailable }
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -775,7 +775,7 @@ priv fn lc_resume_all(
     mission_id: str,
     request_id: str,
     ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { sql.Error, host_blood.missions.delivery.Error } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { sql.Error, host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) {
         fail host_blood.missions.delivery.Error.StoreUnavailable
     }
@@ -851,7 +851,7 @@ priv fn lc_prepare_resume(
     mission_id: str,
     request_id: str,
     ts_ms: u64,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) {
         fail host_blood.missions.delivery.Error.StoreUnavailable
     }
@@ -970,7 +970,7 @@ priv fn lc_complete_resume(
     mission_id: str,
     request_id: str,
     ts_ms: u64,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) {
         fail host_blood.missions.delivery.Error.StoreUnavailable
     }
@@ -1007,7 +1007,7 @@ priv fn lc_resume_multi_workers(
     request_id: str,
     build_id: str,
     ts_ms: u64,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) {
         fail host_blood.missions.delivery.Error.StoreUnavailable
     }
@@ -1053,7 +1053,7 @@ priv fn lc_resume_worker_item(
     project_id: str,
     attempt_id: str,
     ts_ms: u64,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) {
         fail host_blood.missions.delivery.Error.StoreUnavailable
     }
@@ -1237,7 +1237,7 @@ priv fn lc_resume_multi_verify(
     request_id: str,
     build_id: str,
     ts_ms: u64,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) {
         fail host_blood.missions.delivery.Error.StoreUnavailable
     }
@@ -1340,7 +1340,7 @@ priv fn lc_resume_legacy_verify(
     request_id: str,
     build_id: str,
     ts_ms: u64,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, host_blood.missions.delivery.Error } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) {
         fail host_blood.missions.delivery.Error.StoreUnavailable
     }

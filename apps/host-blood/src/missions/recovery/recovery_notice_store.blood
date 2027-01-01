@@ -216,7 +216,7 @@ pub fn worker_recovery_scan(
 /// publication all bind to.
 pub fn worker_recovery_claim(
     db_path: str,
-) -> Option<WorkerRecoveryClaim> needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
+) -> Option<WorkerRecoveryClaim> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { WorkerRecoveryError } {
     let result = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> Option<WorkerRecoveryClaim> {
@@ -249,7 +249,7 @@ pub fn worker_recovery_claim(
 /// startup owner calls this exactly once under the Host process lock.
 pub fn worker_recovery_restart(
     db_path: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { WorkerRecoveryError } {
     let result = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
             let _ = sql.exec(WORKER_RECOVERY_PARK_DISPATCHES_SQL, [])?
@@ -268,7 +268,7 @@ pub fn worker_recovery_restart(
 pub fn worker_recovery_still_claimed(
     db_path: str,
     claim: WorkerRecoveryClaim,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { WorkerRecoveryError } {
     let result = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
             sql.tx(|mut tx: sql.Tx| -> bool {
@@ -299,7 +299,7 @@ pub fn worker_recovery_publish(
     db_path: str,
     claim: WorkerRecoveryClaim,
     advice: Option<host_blood.toolkits.codemode.WorkerAssessmentAdvice>,
-) needs { std.sys.Fs, std.sys.Clock } fails { WorkerRecoveryError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { WorkerRecoveryError } {
     let result = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> () {

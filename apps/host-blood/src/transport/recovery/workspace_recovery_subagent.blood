@@ -241,6 +241,7 @@ priv fn sgr_row(rows: sql.Rows, index: u64) -> SgrRow fails {
 
 priv fn sgr_observe_all(path: str) -> Vec<SgrRow> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
     try {
@@ -286,7 +287,7 @@ priv fn sgr_no_effects(
 
 priv fn sgr_old_has_effects(
     path: str, attempt_id: str,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { WorkspaceRecoveryError } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { WorkspaceRecoveryError } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -497,6 +498,7 @@ priv fn sgr_list_one(
     path: str, row: SgrRow, live: Option<str>, proof: bool,
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Clock, SubagentRecoveryAuthority,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
     try {
@@ -539,6 +541,7 @@ priv fn sgr_list_one(
 /// attempts are filtered before a row is emitted.
 pub fn list_subagent_workspace_recovery(path: str) -> Vec<str> needs {
     std.sys.Fs, std.sys.Clock, SubagentRecoveryAuthority,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     let rows = sgr_observe_all(path.clone())?
     let out: Vec<str> = []
@@ -576,6 +579,7 @@ priv fn sgr_pre(
     path: str, request_id: str, target: WorkspaceRecoveryTarget,
 ) -> SgrPre needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { WorkspaceRecoveryError } {
     if !(std.sys.Fs.exists(path.clone()) ?? false) { fail .Store }
     try {

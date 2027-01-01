@@ -173,7 +173,7 @@ priv fn ldr_seal(
     "{\"mission\":\"${mission}\",\"selection\":${selection_json},\"stamp\":${ldr_stamp()},\"source\":\"${source}\",\"mounts\":[],\"mode\":null,\"registry\":\"registry\",\"position\":{\"role\":\"leader\",\"conversation_id\":\"${conversation}\",\"authority_revision\":\"a\",\"instructions_revision\":\"i\",\"context_revision\":\"c\",\"covered_exchange\":\"\"},\"workflow\":\"workflow\",\"prompt\":\"${digest}\",\"history\":\"history\",\"checkpoint\":null}"
 }
 
-priv fn ldr_open_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ldr_open_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
@@ -181,26 +181,26 @@ priv fn ldr_open_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clo
 
 priv fn ldr_params(
     path: str, statement: str, params: [sql.Val],
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn ldr_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ldr_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
 }
 
-priv fn ldr_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ldr_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(statement, [])?
     }
     value ?? -1i64
 }
 
-priv fn ldr_fixture(dir: std.test.TempDir, agent: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+priv fn ldr_fixture(dir: std.test.TempDir, agent: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError } {
     let path = dir.join("host.sqlite3")?
     ldr_open_exec(path.clone(), LDR_SCHEMA)?
     let selection = std.json.encode(ldr_selection(agent.clone()))
@@ -255,7 +255,7 @@ priv fn ldr_fixture(dir: std.test.TempDir, agent: str) -> str needs { std.sys.Fs
 priv fn ldr_reset_evidence(
     path: str, agent: str, dispatch: Option<str>, witness: Option<str>,
     reply: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let selection = std.json.encode(ldr_selection(agent.clone()))
     let seal = ldr_seal(
         LDR_MISSION.clone(), selection.clone(), "human".clone(),
@@ -296,7 +296,7 @@ priv fn ldr_target(mission: str, attempt: str) -> WorkspaceRecoveryTarget {
     }
 }
 
-priv fn ldr_claim(path: str, request: str, mission: str, attempt: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ldr_claim(path: str, request: str, mission: str, attempt: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let target = ldr_target(mission, attempt)
     let items: Vec<WorkspaceRecoveryTarget> = []
     items.push(target)

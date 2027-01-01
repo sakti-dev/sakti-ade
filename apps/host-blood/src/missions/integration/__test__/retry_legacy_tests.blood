@@ -60,19 +60,19 @@ priv fn rl_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
     text
 }
 
-priv fn rl_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rl_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
 }
 
-priv fn rl_exec_params(path: str, statement: str, params: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rl_exec_params(path: str, statement: str, params: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn rl_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+priv fn rl_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return -1i64 }
     let value: Option<i64> = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -82,7 +82,7 @@ priv fn rl_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.C
     value ?? -1i64
 }
 
-priv fn rl_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn rl_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return "" }
     let value: Option<str> = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -94,6 +94,7 @@ priv fn rl_text(path: str, statement: str) -> str needs { std.sys.Fs, std.sys.Cl
 
 priv fn rl_seed(dir: std.test.TempDir, path: str) -> RlFixture needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } fails { std.sys.IoError, std.sys.Nonzero, sql.Error, std.Malformed } {
     let repo = dir.join("repo")?
     std.sys.Fs.make_dir_all(repo.clone())?
@@ -230,6 +231,7 @@ priv fn rl_seed(dir: std.test.TempDir, path: str) -> RlFixture needs {
 priv fn rl_retry_check(path: str, attempt: str, request_id: str, ts_ms: u64) -> bool needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    std.sys.Random,
 } fails { IntegrationRetryError } {
     retry_integration(path, RL_MISSION, attempt, request_id, ts_ms)?
 }
@@ -237,6 +239,7 @@ priv fn rl_retry_check(path: str, attempt: str, request_id: str, ts_ms: u64) -> 
 priv fn rl_retry_rejected(path: str, attempt: str, request_id: str, ts_ms: u64) -> str needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
+    std.sys.Random,
 } {
     let _ = retry_integration(path, RL_MISSION, attempt, request_id, ts_ms) catch {
         error => return "rejected",
@@ -443,6 +446,7 @@ priv fn rl_init_repo(repo: str) needs { std.sys.Fs, std.sys.Process } fails { st
 
 priv fn rl_seed_graph(dir: std.test.TempDir, path: str) -> RlGraphFixture needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } fails { std.sys.IoError, std.sys.Nonzero, sql.Error, std.Malformed } {
     let repo_a = dir.join("repo-a")?
     let repo_b = dir.join("repo-b")?

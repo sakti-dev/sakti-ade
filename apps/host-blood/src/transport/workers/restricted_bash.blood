@@ -90,7 +90,7 @@ pub fn restricted_bash_tool(
     host_blood.toolkits.codemode.BashOutputStore,
     host_blood.toolkits.codemode.Cancellation,
     host_blood.permissions.PermissionGate,
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
 } {
     let prepared = match restricted_bash_prepare(run, scope, call, script_id) {
         .Ok(value) => value,
@@ -127,6 +127,7 @@ pub layer RestrictedBashTools(
     host_blood.toolkits.codemode.BashOutputStore,
     host_blood.toolkits.codemode.Cancellation,
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
@@ -156,6 +157,7 @@ pub layer RestrictedCodeModeRuntime(
     host_blood.toolkits.workspace.Access,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
     std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     fn execute(
         script: host_blood.toolkits.codemode.Script,

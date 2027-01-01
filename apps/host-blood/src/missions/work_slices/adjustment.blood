@@ -127,7 +127,7 @@ pub fn adjust_slices(
     mission_id: str,
     request: host_blood.missions.lifecycle.AdjustmentRequest,
     ts_ms: u64,
-) -> host_blood.missions.lifecycle.AdjustmentAccepted needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> host_blood.missions.lifecycle.AdjustmentAccepted needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !host_blood.missions.specify.valid_uuid(mission_id)
         || !host_blood.missions.specify.valid_uuid(request.request_id)
         || !host_blood.missions.specify.valid_uuid(request.build_id)

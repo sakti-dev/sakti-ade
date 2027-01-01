@@ -78,7 +78,7 @@ CREATE TABLE build_authorizations (
 );
 """
 
-priv fn a_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn a_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(A_HOST_SCHEMA)?
         sql.exec_script(host_blood.captain.PLAN_SQLITE_SCHEMA)?
@@ -86,7 +86,7 @@ priv fn a_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { 
     }
 }
 
-priv fn a_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn a_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec("INSERT INTO projects (project_id, name, root_path, common_dir) VALUES (?, ?, ?, ?)", [
             sql.text(project_id),
@@ -97,7 +97,7 @@ priv fn a_seed_project(path: str, project_id: str, name: str) needs { std.sys.Fs
     }
 }
 
-priv fn a_seed_completed_plan(path: str) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.captain.StoreError } {
+priv fn a_seed_completed_plan(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.captain.StoreError } {
     provide { host_blood.captain.Store.Sqlite(path) } {
         let submission = host_blood.captain.Submission {
             request_id: A_PLAN_TURN,
@@ -129,14 +129,14 @@ priv struct AValueRow {
     pub value: str,
 }
 
-priv fn a_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn a_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
     }
 }
 
-priv fn a_query_text_at(path: str, statement: str, ordinal: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn a_query_text_at(path: str, statement: str, ordinal: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let rows = sql.query_as<AValueRow>(statement, [])?
         let .Some(row) = rows.get_cloned(ordinal) else { return "" }

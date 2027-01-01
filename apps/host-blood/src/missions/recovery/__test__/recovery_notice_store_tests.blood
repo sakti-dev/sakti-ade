@@ -43,13 +43,13 @@ CREATE TABLE worker_action_receipts(permission_id TEXT PRIMARY KEY, attempt_id T
 CREATE TABLE worker_recovery_notices(seq INTEGER PRIMARY KEY AUTOINCREMENT, notice_id TEXT NOT NULL UNIQUE, attempt_id TEXT NOT NULL UNIQUE, worker_version INTEGER NOT NULL, phase_version INTEGER NOT NULL, error_code TEXT NOT NULL, state TEXT NOT NULL, advice_json TEXT);
 """
 
-priv fn wrn_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrn_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }
 }
 
-priv fn wrn_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrn_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(WRN_SCHEMA)?
         let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
@@ -83,6 +83,7 @@ priv fn wrn_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Erro
 priv fn wrn_add_second_attempt(path: str) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     let worker_branch = "sakti/w/${WRN_MISSION}/${WRN_ATTEMPT2}"
     wrn_exec(path, "
@@ -94,19 +95,19 @@ INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,proce
 ")?
 }
 
-priv fn wrn_text_cell(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrn_text_cell(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(query, [])?
     }
 }
 
-priv fn wrn_i64_cell(path: str, query: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrn_i64_cell(path: str, query: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(query, [])?
     }
 }
 
-priv fn wrn_notice_state(path: str, notice_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrn_notice_state(path: str, notice_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(
             "SELECT state FROM worker_recovery_notices WHERE notice_id=?1",
@@ -144,7 +145,7 @@ priv fn wrn_uuid_shape(value: str) -> bool {
     true
 }
 
-priv fn wrn_queue_notice(path: str, notice_id: str, attempt_id: str, error_code: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrn_queue_notice(path: str, notice_id: str, attempt_id: str, error_code: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO worker_recovery_notices(notice_id,attempt_id,worker_version,phase_version,error_code,state)

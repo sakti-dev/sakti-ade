@@ -3,7 +3,7 @@ namespace host_blood
 priv const CAPTAIN_DRAFT_TURN: str = "11111111-1111-4111-8111-111111111111"
 priv const CAPTAIN_DRAFT_PROJECT: str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
-priv layer CaptainDraftFixture(path: str): host_blood.missions.approval.ProposalDrafts needs { std.sys.Fs, std.sys.Clock } {
+priv layer CaptainDraftFixture(path: str): host_blood.missions.approval.ProposalDrafts needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn create(request: host_blood.missions.approval.CreateMissionProposal)
         -> host_blood.missions.approval.AcceptedFullProposal fails { host_blood.missions.approval.ProposalWriteError } {
         if request.origin_request_id != CAPTAIN_DRAFT_TURN || request.input.brief.title != "Draft" {

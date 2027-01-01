@@ -513,6 +513,7 @@ priv fn vc_replay(
 
 priv fn vc_read_pins(path: str, mission: str, review: str) -> Option<VerifyChatPins> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { VerifyChatError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Store }
     try {
@@ -528,7 +529,7 @@ priv fn vc_read_pins(path: str, mission: str, review: str) -> Option<VerifyChatP
 priv fn vc_load_transcript(
     path: str, mission: str, review: str, run: str,
     after_sequence: Option<u64>, limit: Option<u32>,
-) -> VerifyChatTranscript needs { std.sys.Fs, std.sys.Clock } fails { VerifyChatError } {
+) -> VerifyChatTranscript needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { VerifyChatError } {
     if !vc_canonical(mission.clone()) || !vc_canonical(review.clone())
         || !vc_canonical(run.clone())
     {
@@ -588,6 +589,7 @@ pub fn verify_chat_transcript(
     after_sequence: Option<u64>, limit: Option<u32>,
 ) -> VerifyChatTranscript needs {
     std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process,
+    std.sys.Random,
 } fails { VerifyChatError } {
     let before = vc_load_transcript(path, mission.clone(), review.clone(), run.clone(), after_sequence, limit)?
     if !before.can_send { return before }

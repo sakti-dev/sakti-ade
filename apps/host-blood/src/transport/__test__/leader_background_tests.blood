@@ -175,7 +175,7 @@ priv fn lb_repo(root: str) needs { std.sys.Process, std.sys.Fs } fails {
     ()
 }
 
-priv fn lb_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lb_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
@@ -183,19 +183,19 @@ priv fn lb_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } f
 
 priv fn lb_exec_params(
     path: str, statement: str, params: [sql.Val],
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn lb_text(path: str, statement: str, params: [sql.Val]) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lb_text(path: str, statement: str, params: [sql.Val]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, params)?
     }
 }
 
-priv fn lb_int(path: str, statement: str, params: [sql.Val]) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn lb_int(path: str, statement: str, params: [sql.Val]) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(statement, params)?
     }
@@ -229,7 +229,7 @@ priv fn lb_seed(
     root: str,
     commit: str,
     state: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     lb_exec(path.clone(), LB_SCHEMA)?
     let common = std.path.join(root.clone(), ".git")
     lb_exec_params(
@@ -567,7 +567,7 @@ priv fn lb_seed_journal(
     attempt: str,
     state: str,
     cancelled: i64,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     lb_exec_params(
         path.clone(),
         "INSERT INTO subagent_runs(id,parent_scope,parent_id,parent_ordinal,preset,arguments,title,task,status,started_ms)
@@ -608,6 +608,8 @@ test "leader background tick interrupts a stopped parent candidate and preserves
         std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live,
         std.sys.TlsRoots.Live, std.sys.Env.Test, std.sys.Clock.Live,
         std.sys.SystemProcess, std.sys.Random.Live, std.os.Libc,
+        tls.awslc.Sys,
+        tls.awslc.Live,
     } {
         let dir = std.test.TempDir.with_prefix("leader-bg-tick")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -733,6 +735,7 @@ priv fn lb_prepare_candidate(
 ) -> host_blood.toolkits.subagents.BackgroundCandidate needs {
     host_blood.projects.CheckoutResolver, host_blood.agents.Adapter,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.toolkits.subagents.DispatchError } {
     let prepared = provide {
         LeaderParentAuthority(path.clone(), LB_TURN.clone(), grant.grant.parent_stamp.clone(), false),

@@ -9,7 +9,7 @@ priv fn rwt_setup_build(
     verdict_json: str,
     direction: str,
     selection_json: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     sp_create_fixture(path)?
     sp_seed_mission(path)?
     sp_seed_legacy_revision(path)?

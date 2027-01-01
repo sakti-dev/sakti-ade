@@ -49,13 +49,13 @@ CREATE TABLE blood_multi_slices (
 );
 """
 
-priv fn pm_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pm_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(PM_FIXTURE_SCHEMA)?
     }
 }
 
-priv fn pm_seed_mission(path: str, mission_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pm_seed_mission(path: str, mission_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO mission_approvals(
@@ -70,7 +70,7 @@ priv fn pm_seed_mission(path: str, mission_id: str) needs { std.sys.Fs, std.sys.
     }
 }
 
-priv fn pm_seed_running_slice(path: str, build_id: str, mission_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pm_seed_running_slice(path: str, build_id: str, mission_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO blood_multi_builds(
@@ -92,7 +92,7 @@ priv fn pm_seed_running_slice(path: str, build_id: str, mission_id: str) needs {
     }
 }
 
-priv fn pm_finish_slice(path: str, build_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn pm_finish_slice(path: str, build_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "UPDATE blood_multi_slices SET state='interrupted',error_code='host_interrupted',updated_ms=2

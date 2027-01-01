@@ -95,13 +95,13 @@ priv layer WrdAdviser(
     }
 }
 
-priv fn wrd_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrd_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }
 }
 
-priv fn wrd_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrd_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(WRD_SCHEMA)?
         let brief = "{\"title\":\"Fix\",\"objective\":\"Fix it\",\"constraints\":[],\"acceptance_criteria\":[\"works\"],\"exploration_ids\":[]}"
@@ -135,6 +135,7 @@ priv fn wrd_seed(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Erro
 priv fn wrd_add_second_attempt(path: str) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     let worker_branch = "sakti/w/${WRD_MISSION}/${WRD_ATTEMPT2}"
     wrd_exec(path, "
@@ -146,19 +147,19 @@ INSERT INTO worker_runs(operation_id,attempt_id,generation,dispatch,reaped,proce
 ")?
 }
 
-priv fn wrd_text_cell(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrd_text_cell(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(query, [])?
     }
 }
 
-priv fn wrd_i64_cell(path: str, query: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrd_i64_cell(path: str, query: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(query, [])?
     }
 }
 
-priv fn wrd_notice_state(path: str, attempt_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wrd_notice_state(path: str, attempt_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(
             "SELECT state FROM worker_recovery_notices WHERE attempt_id=?1",

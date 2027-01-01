@@ -52,13 +52,13 @@ priv fn rr_old_schema() -> str {
     );"
 }
 
-priv fn rr_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn rr_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
 }
 
-priv fn rr_apply_migration(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, std.Malformed } {
+priv fn rr_apply_migration(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError, std.Malformed } {
     let migration = std.path.resolve(
         std.path.join("..", "host/reylo/migrations/20261227195250_single_verify_receipt.sql"),
     ) ?? "missing-receipt-migration"
@@ -66,7 +66,7 @@ priv fn rr_apply_migration(path: str) needs { std.sys.Fs, std.sys.Clock } fails 
     rr_exec(path, statement)?
 }
 
-priv fn rr_create(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError, std.Malformed } {
+priv fn rr_create(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.sys.IoError, std.Malformed } {
     rr_exec(path.clone(), rr_old_schema())?
     rr_apply_migration(path)?
 }
@@ -79,7 +79,7 @@ priv fn rr_seed(
     result: Option<str>,
     receipt: Option<str>,
     reverify: i64,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let commit_value = match commit {
         .None => sql.Val.Null,
         .Some(value) => sql.text(value),
@@ -404,7 +404,7 @@ test "single review receipt: a migrated legacy row and a tool-free review reopen
 }
 
 test "single review receipt: reset and recovery paths clear a stored receipt" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("single-review-receipt-reset")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

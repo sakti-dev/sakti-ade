@@ -121,14 +121,14 @@ priv struct MsProject {
     pub common_dir: str,
 }
 
-priv fn ms_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ms_create_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(MS_BASE_SCHEMA)?
         let _ = sql.exec_script(MULTI_SCHEDULER_SQLITE_SCHEMA)?
     }
 }
 
-priv fn ms_seed_mission(path: str, mission_id: str, projects: Vec<MsProject>, content: host_blood.missions.specify.RevisionContent) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ms_seed_mission(path: str, mission_id: str, projects: Vec<MsProject>, content: host_blood.missions.specify.RevisionContent) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let proposal = "p-${mission_id}"
         let origin = "o-${mission_id}"
@@ -244,19 +244,19 @@ priv fn ms_project_c() -> MsProject {
     }
 }
 
-priv fn ms_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ms_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<str>(statement, [])?
     }
 }
 
-priv fn ms_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ms_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn ms_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ms_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
@@ -436,7 +436,7 @@ priv fn ms_git_text(where: str, args: Vec<str>) -> str needs { std.sys.Process }
     text
 }
 
-priv fn ms_seed_check_snapshot(path: str, text: str, digest: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ms_seed_check_snapshot(path: str, text: str, digest: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let blob: Vec<u8> = std.bytes.of_str(text)
         let _ = sql.exec(

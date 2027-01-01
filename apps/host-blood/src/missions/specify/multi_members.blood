@@ -5,7 +5,7 @@ namespace host_blood.missions.specify
 /// Membership is Host-owned state written when the Mission approval lands. Mount preparation
 /// trusts only these saved rows, never a Project list carried by a provider message or a tool
 /// argument.
-pub fn saved_members(path: str, mission_id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+pub fn saved_members(path: str, mission_id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail StoreError.Unavailable }
     let rows = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

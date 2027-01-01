@@ -55,26 +55,26 @@ CREATE TABLE subagent_attempts (
 );
 """
 
-priv fn er_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn er_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
 }
 
-priv fn er_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn er_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn er_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn er_query_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
     }
 }
 
-priv fn er_seed_mission(path: str, mission_id: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn er_seed_mission(path: str, mission_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     er_exec_params(path, "INSERT INTO mission_approvals(mission_id) VALUES (?)", [
         sql.text(mission_id),
     ])?
@@ -115,7 +115,7 @@ priv fn er_seed_run(
     attempt_state: str,
     cancelled: i64,
     arguments: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     er_exec_params(path, "INSERT OR REPLACE INTO subagent_runs(id,parent_scope,preset,arguments,status) VALUES (?,?,?,?,?)", [
         sql.text(worker),
         sql.text("plan"),
@@ -139,7 +139,7 @@ priv fn er_seed_run(
     ])?
 }
 
-priv fn er_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn er_fixture(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     er_exec(path, ER_SCHEMA)?
     er_seed_mission(path, ER_MISSION)?
     er_seed_mission(path, ER_MISSION_OTHER)?
@@ -155,7 +155,7 @@ priv fn er_fixture(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Er
 }
 
 test "attach pins completed Explore evidence and replays the pinned attempt" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("explore-report-attach")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?
@@ -180,7 +180,7 @@ test "attach pins completed Explore evidence and replays the pinned attempt" {
 }
 
 test "attach refuses invalid ids, unknown Mission, unavailable evidence and capacity" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
         let dir = std.test.TempDir.with_prefix("explore-report-refusals")?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("host.sqlite3")?

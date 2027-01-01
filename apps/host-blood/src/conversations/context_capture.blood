@@ -29,7 +29,7 @@ pub fn prepare_acp_input(request: host_blood.agents.RunRequest) -> PreparedAcpIn
 /// prompt in ACP text blocks. Record the delivery only after start succeeds.
 pub fn record_started_acp_input(
     path: str, purpose: str, input: PreparedAcpInput,
-) -> () needs { std.sys.Fs, std.sys.Clock } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return }
     let captured_ms = host_blood.util.now_ms()
     if input.selection.agent_id == host_blood.agents.providers.vibe.VIBE_AGENT_ID {
@@ -41,7 +41,7 @@ pub fn record_started_acp_input(
 
 priv fn record_fresh_vibe_input(
     path: str, purpose: str, input: PreparedAcpInput, captured_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let installed = sql.scalar_opt<i64>(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='conversation_context_delivery'",
@@ -77,7 +77,7 @@ priv fn prepared_payload(input: str) -> sql.Val {
 pub fn record_prepared_input(
     path: str, operation: str, purpose: str, selection: host_blood.contracts.Configuration,
     input: str, captured_ms: u64,
-) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO conversation_context_inputs
@@ -103,7 +103,7 @@ priv fn bounded_tool_payload(payload: str) -> sql.Val {
 /// operation. Refused discovery calls and uncaptured turns have no record.
 pub fn start_context_tool(
     path: str, operation: str, tool: str, arguments: str,
-) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<i64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let inserted: Option<Option<i64>> = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             let changed = sql.exec(
@@ -129,7 +129,7 @@ pub fn start_context_tool(
 
 pub fn finish_context_tool(
     path: str, ordinal: i64, ok: bool, payload: str,
-) -> () needs { std.sys.Fs, std.sys.Clock } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let _ = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             let _ = sql.exec(
@@ -239,6 +239,7 @@ priv fn raw_gap_json(seq: i64, label: str) -> str needs { std.sys.Clock } {
 /// Missing schemas or invalid identities leave capture disabled.
 pub fn open_raw_trace(path: str, operation: str, runtime: str) -> bool needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if !raw_uuid(operation.clone()) { return false }
     let .Some(runtime_name) = raw_runtime(runtime) else { return false }
@@ -262,7 +263,7 @@ pub fn open_raw_trace(path: str, operation: str, runtime: str) -> bool needs {
 fn record_raw_event(
     path: str, operation: str, channel: str, direction: Option<str>, kind: str,
     label: str, script_id: Option<str>, call_id: Option<str>, raw_payload_json: str,
-) -> () needs { std.sys.Fs, std.sys.Clock } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let safe_label = if raw_safe_id(label.clone()) { label } else { "runtime event".clone() }
     let safe_script: Option<str> = match script_id {
         .Some(value) if raw_safe_id(value.clone()) => .Some(value.clone()),
@@ -312,7 +313,7 @@ fn record_raw_event(
 /// Record a raw prompt event for one operation.
 pub fn record_raw_prompt(
     path: str, operation: str, label: str, payload_json: str,
-) -> () needs { std.sys.Fs, std.sys.Clock } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     record_raw_event(
         path, operation, "adapter", .Some("adapter_to_runtime".clone()), "prompt",
         label, .None, .None, payload_json,
@@ -322,7 +323,7 @@ pub fn record_raw_prompt(
 /// Record one provider runtime-to-host update.
 pub fn record_raw_update(
     path: str, operation: str, kind: str, label: str, payload_json: str,
-) -> () needs { std.sys.Fs, std.sys.Clock } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     record_raw_event(
         path, operation, "adapter", .Some("runtime_to_adapter".clone()), kind,
         label, .None, .None, payload_json,
@@ -332,7 +333,7 @@ pub fn record_raw_update(
 /// Record one Host-to-runtime tool reply.
 pub fn record_raw_reply(
     path: str, operation: str, call_id: Option<str>, label: str, payload_json: str,
-) -> () needs { std.sys.Fs, std.sys.Clock } {
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     record_raw_event(
         path, operation, "adapter", .Some("adapter_to_runtime".clone()), "tool_result",
         label, .None, call_id, payload_json,
@@ -343,6 +344,7 @@ pub fn record_raw_reply(
 /// interruption gap; a completed turn records one final `turn_end` event.
 pub fn close_raw_trace(path: str, operation: str, completed: bool, reason: str) -> () needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if completed {
         record_raw_event(
@@ -373,7 +375,7 @@ pub fn close_raw_trace(path: str, operation: str, completed: bool, reason: str) 
 
 /// Retire unfinished context records under the Host startup lock.
 /// An interrupted raw trace records a gap before closing its operation.
-pub fn recover_context_capture(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+pub fn recover_context_capture(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx_write(|mut tx: sql.Tx| -> () {
             let tool_table = tx.scalar_opt<i64>(

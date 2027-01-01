@@ -54,7 +54,7 @@ priv fn ir_dir_id(path: str) -> str needs { std.sys.Fs } {
     "${stat.dev}:${stat.inode}"
 }
 
-priv fn ir_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { VerifyChatError } {
+priv fn ir_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { VerifyChatError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Store }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -63,13 +63,13 @@ priv fn ir_text(path: str, query: str) -> Option<str> needs { std.sys.Fs, std.sy
     } catch { _ => fail .Store }
 }
 
-priv fn ir_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ir_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
 }
 
-priv fn ir_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ir_exec_params(path: str, statement: str, params: [sql.Val]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(statement, params)?
     }

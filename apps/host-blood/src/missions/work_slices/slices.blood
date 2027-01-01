@@ -113,7 +113,7 @@ priv struct EnvelopeRow {
 /// its activity envelope. A claim is the sole authority to start a Worker: the
 /// `UPDATE … WHERE state='queued'` row check, the attempt row, and the start
 /// event commit together, so two concurrent attempts cannot both win.
-pub layer Slices.Sqlite(db_path: str): Slices needs { std.sys.Fs, std.sys.Clock } {
+pub layer Slices.Sqlite(db_path: str): Slices needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn materialize(build: host_blood.missions.build.Authorization, ts_ms: u64) -> Slice fails { Error } {
         store_materialize(db_path, build, ts_ms) catch {
             Error.InvalidRequest => fail .InvalidRequest,
@@ -164,7 +164,7 @@ pub layer Slices.Sqlite(db_path: str): Slices needs { std.sys.Fs, std.sys.Clock 
 ///
 /// Returns the oldest still-queued slice in creation order. Claim it with a
 /// fresh attempt ID through [[Slices.claim]]; a queued row is never a claim.
-pub fn pending_slice(path: str) -> Option<Slice> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn pending_slice(path: str) -> Option<Slice> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -181,7 +181,7 @@ pub fn pending_slice(path: str) -> Option<Slice> needs { std.sys.Fs, std.sys.Clo
 
 // --- Materializing one slice ------------------------------------------------
 
-priv fn store_materialize(path: str, build: host_blood.missions.build.Authorization, ts_ms: u64) -> Slice needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_materialize(path: str, build: host_blood.missions.build.Authorization, ts_ms: u64) -> Slice needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     require_authorization(build)?
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -252,7 +252,7 @@ priv fn match_authorization(saved: Slice, build: host_blood.missions.build.Autho
 
 // --- Claiming an attempt ----------------------------------------------------
 
-priv fn store_claim(path: str, build: host_blood.missions.build.Authorization, attempt_id: str, ts_ms: u64) -> Option<Claim> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_claim(path: str, build: host_blood.missions.build.Authorization, attempt_id: str, ts_ms: u64) -> Option<Claim> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     require_authorization(build)?
     if attempt_id.is_empty() || attempt_id.len() > ATTEMPT_LIMIT {
         fail Error.InvalidRequest
@@ -303,7 +303,7 @@ priv fn store_claim(path: str, build: host_blood.missions.build.Authorization, a
 
 // --- Committing an outcome --------------------------------------------------
 
-priv fn store_finish(path: str, claim: Claim, outcome: Outcome, ts_ms: u64) -> Slice needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_finish(path: str, claim: Claim, outcome: Outcome, ts_ms: u64) -> Slice needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     if claim.attempt_id.is_empty() || claim.attempt_id.len() > ATTEMPT_LIMIT {
         fail Error.InvalidRequest
     }
@@ -444,7 +444,7 @@ priv fn diff_columns(plan: FinishPlan) -> (Option<str>, Option<str>) {
 
 // --- Restart recovery -------------------------------------------------------
 
-priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     store_require_existing(path)?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx_write(|mut tx: sql.Tx| -> u64 {
@@ -487,7 +487,7 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.
 
 // --- Reading a Build --------------------------------------------------------
 
-priv fn store_view(path: str, build_id: str, after_seq: u64, limit: u64) -> Option<View> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+priv fn store_view(path: str, build_id: str, after_seq: u64, limit: u64) -> Option<View> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     if build_id.is_empty() {
         fail Error.InvalidRequest
     }
@@ -528,7 +528,7 @@ priv fn store_view(path: str, build_id: str, after_seq: u64, limit: u64) -> Opti
 /// Append streamed text to the single-slice journal under the active claim.
 pub fn append_worker_text(
     path: str, claim: Claim, delta: str, ts_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, Error } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx_write(|mut tx: sql.Tx| -> bool {

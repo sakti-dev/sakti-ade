@@ -74,7 +74,7 @@ priv fn durable_sql_error(error: sql.Error) -> DurabilityError {
 
 /// A restarted Host cannot know whether an unsettled Assessment turn ran.
 /// Keep its evidence and reserve resumability for proven interruption.
-pub fn recover_assessment_attempts(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { DurabilityError } {
+pub fn recover_assessment_attempts(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DurabilityError } {
     let _ = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             let _ = sql"UPDATE assessment_attempts SET state='unknown' WHERE state IN ('reserved','running')".exec()?
@@ -91,7 +91,7 @@ pub fn admit_durable_run(
     owner: DurableRunOwner,
     code: str,
     started_ms: u64,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { DurabilityError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DurabilityError } {
     let started = durable_int(started_ms)?
     let line_count = durable_int(code.lines().len())?
     let scope = scope_key(owner.scope)
@@ -159,7 +159,7 @@ pub fn settle_durable_run(
 pub fn interrupt_durable_runs(
     path: str,
     ended_ms: u64,
-) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { DurabilityError } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { DurabilityError } {
     let ended = durable_int(ended_ms)?
     let changed = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

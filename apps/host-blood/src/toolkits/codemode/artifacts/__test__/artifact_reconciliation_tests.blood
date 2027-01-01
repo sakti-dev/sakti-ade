@@ -22,7 +22,7 @@ priv struct ArFixture {
     pub directory: str,
 }
 
-priv fn ar_fixture(base: str, directory_mode: u32) -> ArFixture needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+priv fn ar_fixture(base: str, directory_mode: u32) -> ArFixture needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
     let root = std.path.join(base, "data")
     std.sys.Fs.create_dir_mode(root.clone(), 0o700)?
     let database = std.path.join(root.clone(), "host.sqlite3")
@@ -48,6 +48,7 @@ priv fn ar_stage_tx(
     fixture: ArFixture, id: str, content: [u8], ended_ms: u64,
 ) -> Result<OverflowArtifact, OverflowPublishError> needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     let result: Result<OverflowArtifact, OverflowPublishError> = try {
         let produced = provide { sql.sqlite.Open(fixture.database.clone(), host_blood.db.db_open_options()) } {
@@ -68,6 +69,7 @@ priv fn ar_stage_tx(
 
 priv fn ar_publish_committed(fixture: ArFixture, id: str, text: str, ended_ms: u64) needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     let content = std.bytes.of_str(text.clone())
     let artifact = match ar_stage_tx(fixture, id, content.view_of(), ended_ms) {
@@ -85,14 +87,14 @@ priv fn ar_write_private(path: str, text: str) needs { std.os.Libc } {
     std.os.close_quiet(move fd)
 }
 
-priv fn ar_count_receipts(database: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ar_count_receipts(database: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(database, host_blood.db.db_open_options()) } {
         sql.scalar<i64>("SELECT count(*) FROM codemode_overflow_artifacts", [])?.to_u64()
     }
 }
 
 test "artifact reconciliation removes unreceipted Host leaves and preserves receipts and other namespace files" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifact-reconcile")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = ar_fixture(temp.path(), 0o700)?
@@ -146,7 +148,7 @@ test "artifact reconciliation removes unreceipted Host leaves and preserves rece
 }
 
 test "artifact reconciliation covers publication before receipt commit" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifact-reconcile-crash")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = ar_fixture(temp.path(), 0o700)?
@@ -186,7 +188,7 @@ test "artifact reconciliation covers publication before receipt commit" {
 }
 
 test "artifact reconciliation refuses a live publisher transaction and preserves its staged file" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifact-reconcile-live")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = ar_fixture(temp.path(), 0o700)?
@@ -240,7 +242,7 @@ test "artifact reconciliation refuses a live publisher transaction and preserves
 }
 
 test "artifact reconciliation refuses a linked or loose artifact directory without deleting" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifact-reconcile-private")?
         defer std.test.TempDir.close_quiet(move temp)
         let fixture = ar_fixture(temp.path(), 0o700)?
@@ -265,7 +267,7 @@ test "artifact reconciliation refuses a linked or loose artifact directory witho
 }
 
 test "artifact reconciliation skips an absent receipt table or artifact directory" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("artifact-reconcile-skip")?
         defer std.test.TempDir.close_quiet(move temp)
         let root = std.path.join(temp.path(), "data")

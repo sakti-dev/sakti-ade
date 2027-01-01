@@ -118,6 +118,7 @@ priv fn wt_state(mode: str) -> std.sync.Shared<std.sync.Mutex<WrState>> {
 priv fn wt_prove(mut state: WrState, candidate: WitnessCandidate) -> Option<WitnessProof> needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     state.calls += 1u64
     state.last_child = candidate.child_id.clone()
@@ -166,13 +167,14 @@ priv layer WrProvider(
 ): WitnessProvider needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn prove(candidate: WitnessCandidate) -> Option<WitnessProof> {
         std.sync.Shared.with_mutex(cell) { mut state => wt_prove(mut state, candidate) }
     }
 }
 
-priv fn wt_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Clock } fails {
+priv fn wt_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails {
     std.sys.IoError, sql.Error,
 } {
     let root = std.path.join(base, "data")
@@ -185,7 +187,7 @@ priv fn wt_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Clock } fails {
     }
 }
 
-priv fn wt_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wt_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(query)?
     }
@@ -193,7 +195,7 @@ priv fn wt_exec(path: str, query: str) needs { std.sys.Fs, std.sys.Clock } fails
 
 priv fn wt_exec_params(
     path: str, query: str, params: [sql.Val],
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(query, params)?
     }
@@ -201,7 +203,7 @@ priv fn wt_exec_params(
 
 priv fn wt_rows(
     path: str, query: str, params: [sql.Val],
-) -> sql.Rows needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> sql.Rows needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         match sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, query, params, 0u64)? {
             sql.BatchOut.Rows { rows } => rows,
@@ -227,7 +229,7 @@ priv fn wt_cell_int(rows: sql.Rows, row: u64, column: u64) -> i64 {
 
 priv fn wt_text(
     path: str, query: str, params: [sql.Val],
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let rows = wt_rows(path, query, params)?
     if rows.is_empty() { return .None }
     .Some(wt_cell_text(rows, 0u64, 0u64))
@@ -235,7 +237,7 @@ priv fn wt_text(
 
 priv fn wt_int(
     path: str, query: str, params: [sql.Val],
-) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     let rows = wt_rows(path, query, params)?
     if rows.is_empty() { return -999999i64 }
     wt_cell_int(rows, 0u64, 0u64)
@@ -246,6 +248,7 @@ priv fn wt_insert_candidate(
 ) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     let arguments = "{\"preset\":\"explore\",\"task\":\"$child\"}"
     wt_exec_params(
@@ -289,6 +292,7 @@ priv fn wt_insert_candidate(
 priv fn wt_insert_default(path: str) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     wt_insert_candidate(path, WR_CHILD, WR_OLD_ATTEMPT, "pre_offer", "interrupted", .None)?
 }
@@ -298,6 +302,7 @@ priv fn wt_insert_request(
 ) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     let targets = "[{\"scope\":\"subagent\",\"mission_id\":\"${child}\",\"attempt_id\":\"${attempt}\"}]"
     wt_exec_params(
@@ -334,7 +339,7 @@ priv fn wt_set_mutation(
 }
 
 test "witness recovery observes durable pre-offer candidates only" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("witness-observe")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = wt_fixture(temp.path())?

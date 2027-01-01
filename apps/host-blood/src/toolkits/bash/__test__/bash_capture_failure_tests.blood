@@ -51,7 +51,7 @@ priv layer BcfCancelAfter(
     }
 }
 
-priv fn bcf_prepare(root: str, path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+priv fn bcf_prepare(root: str, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
     std.sys.Fs.create_dir_mode(root, 0o700)?
     std.sys.write_text(path.clone(), "")?
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

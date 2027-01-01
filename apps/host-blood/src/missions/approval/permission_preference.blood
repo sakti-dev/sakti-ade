@@ -108,6 +108,7 @@ pub fn effective_permission_mode(
 ) -> Option<host_blood.contracts.PermissionMode> needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } fails { PermissionPreferenceError } {
     if !pp_canonical_uuid(mission_id) {
         fail .InvalidRequest
@@ -142,7 +143,7 @@ pub fn set_permission_mode(
     path: str,
     mission_id: str,
     mode: host_blood.contracts.PermissionMode,
-) needs { std.sys.Fs, std.sys.Clock } fails { PermissionPreferenceError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { PermissionPreferenceError } {
     if !pp_canonical_uuid(mission_id) {
         fail .InvalidRequest
     }

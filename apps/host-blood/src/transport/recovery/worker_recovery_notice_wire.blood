@@ -34,7 +34,7 @@ priv fn worker_recovery_notice_db_path() -> Option<str> needs { std.sys.Env } {
 /// dispatch before generic Mission reads.
 pub fn worker_recovery_notice_route_ctx(
     ctx: RequestCtx,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let mission = ctx.param("mission_id") ?? return .None
     let slice_id = ctx.param("slice_id") ?? return .None
     let attempt_id = ctx.param("attempt_id") ?? return .None
@@ -61,7 +61,7 @@ pub fn worker_recovery_notice_route_ctx(
 
 pub fn worker_recovery_notice_route(
     route: IrohRoute,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let base = match try route.path.find("?") {
         .Ok(idx) => route.path[0..idx].clone(),
         .Err(_) => route.path.clone(),
@@ -91,6 +91,6 @@ pub fn worker_recovery_notice_route(
 pub fn worker_recovery_notice_wire(
     method: str,
     path: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     worker_recovery_notice_route(IrohRoute { method: method.clone(), path: path.clone() })
 }

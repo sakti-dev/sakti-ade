@@ -177,6 +177,7 @@ pub layer host_blood.missions.delivery.Merger.Sqlite(path: str, strict_pins: boo
     host_blood.projects.Store,
     host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     fn approve(mission_id: str, request: host_blood.missions.delivery.MergeRequest, review: host_blood.missions.delivery.Review) -> bool fails { host_blood.missions.delivery.Error } {
         try {
@@ -213,7 +214,7 @@ pub layer host_blood.missions.delivery.Merger.Sqlite(path: str, strict_pins: boo
 
 // --- Approval and exact replay ---------------------------------------------
 
-priv fn mm_approve(path: str, mission_id: str, request: host_blood.missions.delivery.MergeRequest, review: host_blood.missions.delivery.Review, require_saved_review: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+priv fn mm_approve(path: str, mission_id: str, request: host_blood.missions.delivery.MergeRequest, review: host_blood.missions.delivery.Review, require_saved_review: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     if !host_blood.missions.specify.valid_uuid(mission_id)
         || !host_blood.missions.specify.valid_uuid(request.request_id)
         || !host_blood.missions.specify.valid_uuid(request.review_id)
@@ -319,7 +320,7 @@ priv fn mm_approve(path: str, mission_id: str, request: host_blood.missions.deli
     }
 }
 
-priv fn mm_replay(path: str, mission_id: str, request: host_blood.missions.delivery.MergeRequest) -> bool needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+priv fn mm_replay(path: str, mission_id: str, request: host_blood.missions.delivery.MergeRequest) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     if !host_blood.missions.specify.valid_uuid(mission_id)
         || !host_blood.missions.specify.valid_uuid(request.request_id)
         || !host_blood.missions.specify.valid_uuid(request.review_id)
@@ -345,7 +346,7 @@ priv fn mm_replay(path: str, mission_id: str, request: host_blood.missions.deliv
     }
 }
 
-priv fn mm_current(path: str, build_id: str) -> Option<host_blood.missions.delivery.MergeReceipt> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+priv fn mm_current(path: str, build_id: str) -> Option<host_blood.missions.delivery.MergeReceipt> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     if !host_blood.missions.specify.valid_uuid(build_id) {
         fail .InvalidRequest
     }
@@ -378,6 +379,7 @@ priv fn mm_tick(path: str, strict_pins: bool) -> bool needs {
     host_blood.projects.Store,
     host_blood.projects.CheckoutResolver,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.missions.delivery.Error } {
     let .Some(active) = mm_active(path)? else { return false }
     let request_id = active.request_id.clone()
@@ -542,7 +544,7 @@ priv fn mm_tick(path: str, strict_pins: bool) -> bool needs {
 
 // --- Store transitions ------------------------------------------------------
 
-priv fn mm_record_applied(path: str, op: MergeOp, pin: host_blood.missions.delivery.ProjectPin, oid: str, merged: Vec<host_blood.missions.delivery.MergedProject>) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+priv fn mm_record_applied(path: str, op: MergeOp, pin: host_blood.missions.delivery.ProjectPin, oid: str, merged: Vec<host_blood.missions.delivery.MergedProject>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     let now = (std.sys.Clock.now() / 1000000).to_i64()
     let merged_json = std.json.encode(merged)
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
@@ -578,7 +580,7 @@ priv fn mm_record_applied(path: str, op: MergeOp, pin: host_blood.missions.deliv
     } catch { _ => fail .StoreUnavailable }
 }
 
-priv fn mm_mark_terminal(path: str, request_id: str, phase: str, merged: Vec<host_blood.missions.delivery.MergedProject>, blocked_project: Option<str>, error_code: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+priv fn mm_mark_terminal(path: str, request_id: str, phase: str, merged: Vec<host_blood.missions.delivery.MergedProject>, blocked_project: Option<str>, error_code: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     let now = (std.sys.Clock.now() / 1000000).to_i64()
     let merged_json = std.json.encode(merged)
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
@@ -605,7 +607,7 @@ priv fn mm_record_conflict(
     path: str, op: MergeOp, pin: host_blood.missions.delivery.ProjectPin,
     evidence: host_blood.missions.MergeConflict,
     merged: Vec<host_blood.missions.delivery.MergedProject>,
-) needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     let now = (std.sys.Clock.now() / 1000000).to_i64()
     let merged_json = std.json.encode(merged)
     let evidence_json = std.json.encode(evidence)
@@ -677,6 +679,7 @@ priv fn mm_project_root(project_id: str) -> Option<str> needs {
 
 priv fn mm_leader(path: str, mission_id: str) -> Option<host_blood.contracts.Selection> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     let row = try {
@@ -698,6 +701,7 @@ priv fn mm_accepted_proof(
     path: str, review_id: str, project_id: str,
 ) -> Option<host_blood.missions.MergeRepairProof> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     try {
@@ -718,7 +722,7 @@ priv fn mm_accepted_proof(
 
 // --- Receipts and pins ------------------------------------------------------
 
-priv fn mm_receipts(path: str, build_id: str, review_id: str, pins: Vec<host_blood.missions.delivery.ProjectPin>) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+priv fn mm_receipts(path: str, build_id: str, review_id: str, pins: Vec<host_blood.missions.delivery.ProjectPin>) -> Map<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -903,7 +907,7 @@ priv fn mm_review_valid(review: host_blood.missions.delivery.Review) -> bool {
 
 // --- Rows and small helpers -------------------------------------------------
 
-priv fn mm_active(path: str) -> Option<MergeOp> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+priv fn mm_active(path: str) -> Option<MergeOp> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let row = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -924,7 +928,7 @@ priv fn mm_active(path: str) -> Option<MergeOp> needs { std.sys.Fs, std.sys.Cloc
     }
 }
 
-priv fn mm_load(path: str, request_id: str) -> Option<MergeOp> needs { std.sys.Fs, std.sys.Clock } fails { host_blood.missions.delivery.Error } {
+priv fn mm_load(path: str, request_id: str) -> Option<MergeOp> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { host_blood.missions.delivery.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let row = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

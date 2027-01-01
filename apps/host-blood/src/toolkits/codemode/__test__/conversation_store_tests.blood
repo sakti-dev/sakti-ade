@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS codemode_store (
 ) STRICT;
 """
 
-priv fn cs_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+priv fn cs_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
     let path = std.path.join(base.clone(), "host.sqlite3")
     std.sys.write_text(path.clone(), "")?
     provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
@@ -25,7 +25,7 @@ priv fn cs_fixture(base: str) -> str needs { std.sys.Fs, std.sys.Clock } fails {
 
 priv fn cs_seed(
     path: str, scope: str, conversation_id: str, key: str, value_json: str, updated_ms: i64,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(
             "INSERT INTO codemode_store(scope,conversation_id,key,value_json,updated_ms)
@@ -51,7 +51,7 @@ priv fn cs_apply_committed(
     conversation_id: str,
     delta: StoreDelta,
     updated_ms: u64,
-) -> Result<u64, DurabilityError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<u64, DurabilityError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let result: Result<u64, DurabilityError> = try {
         let produced = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.tx_write(|mut tx: sql.Tx| -> u64 {
@@ -71,7 +71,7 @@ priv fn cs_apply_committed(
 
 priv fn cs_updated_ms(
     path: str, scope: str, conversation_id: str, key: str,
-) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(
             "SELECT updated_ms FROM codemode_store WHERE scope=? AND conversation_id=? AND key=?",
@@ -91,7 +91,7 @@ priv fn cs_repeat(text: str, count: u64) -> str {
 }
 
 test "conversation store loads ordered Rust-shaped rows per scope and conversation" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("conversation-store-load")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = cs_fixture(temp.path())?
@@ -117,7 +117,7 @@ test "conversation store loads ordered Rust-shaped rows per scope and conversati
 }
 
 test "conversation store replaces, deletes, accounts bytes, and orders set before delete" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("conversation-store-apply")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = cs_fixture(temp.path())?
@@ -172,7 +172,7 @@ test "conversation store replaces, deletes, accounts bytes, and orders set befor
 }
 
 test "conversation store rolls back a failed delta inside the caller transaction" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("conversation-store-rollback")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = cs_fixture(temp.path())?
@@ -217,7 +217,7 @@ test "conversation store rolls back a failed delta inside the caller transaction
 }
 
 test "conversation store rejects malformed JSON and budget overflow without partial writes" {
-    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.os.Libc, std.sys.Random.Live } {
         let temp = std.test.TempDir.with_prefix("conversation-store-limits")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = cs_fixture(temp.path())?

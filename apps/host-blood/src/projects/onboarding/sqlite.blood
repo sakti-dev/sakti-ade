@@ -109,7 +109,7 @@ priv struct OnboardingPendingRow {
 /// [ONBOARDING_SQLITE_SCHEMA] through its Reylo migration before the Blood
 /// adapters run. A missing table is a startup precondition, not something a
 /// write can repair.
-pub fn initialize(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn initialize(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let _ = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -285,7 +285,7 @@ priv fn workflow_notes(tx: sql.Tx, project_id: str) -> str needs { sql.Db } fail
     )? ?? ""
 }
 
-pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock } {
+pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn for_project(project_id: str) -> Option<Session> fails { Error } {
         if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
         try {
@@ -495,7 +495,7 @@ pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs, std.sys.Clock } {
 /// Reads never mutate. `stage_review` and `record_completion` run as one
 /// `BEGIN IMMEDIATE` transaction, check the active attempt and the saved
 /// approval first, and then write the state the coordinator may act on.
-pub layer MissionStore.Sqlite(path: str): MissionStore needs { std.sys.Fs, std.sys.Clock } {
+pub layer MissionStore.Sqlite(path: str): MissionStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn mission(mission_id: str) -> MissionView fails { Error } {
         store_mission(path, mission_id) catch {
             Error.UnknownMission => fail .UnknownMission,
@@ -552,7 +552,7 @@ pub layer MissionStore.Sqlite(path: str): MissionStore needs { std.sys.Fs, std.s
     }
 }
 
-priv fn store_mission(path: str, mission_id: str) -> MissionView needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error } {
+priv fn store_mission(path: str, mission_id: str) -> MissionView needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error } {
     if mission_id.is_empty() { fail Error.UnknownMission }
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -576,7 +576,7 @@ priv fn store_mission(path: str, mission_id: str) -> MissionView needs { std.sys
     }
 }
 
-priv fn store_draft(path: str, mission_id: str) -> Option<ManagedDraft> needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error } {
+priv fn store_draft(path: str, mission_id: str) -> Option<ManagedDraft> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<ManagedDraft> {
@@ -596,7 +596,7 @@ priv fn read_managed_draft(tx: sql.Tx, mission_id: str) -> Option<ManagedDraft> 
 }
 
 /// Save the Host-owned draft once. A Mission keeps one draft identity.
-priv fn store_attach_draft(path: str, draft: ManagedDraft) -> ManagedDraft needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn store_attach_draft(path: str, draft: ManagedDraft) -> ManagedDraft needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -632,7 +632,7 @@ priv fn same_draft(saved: ManagedDraft, draft: ManagedDraft) -> bool {
 }
 
 /// Bind a saved review to the active attempt and record its approval.
-priv fn store_stage_review(path: str, review: DraftReview, status: TurnStatus) -> SavedReview needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn store_stage_review(path: str, review: DraftReview, status: TurnStatus) -> SavedReview needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -671,7 +671,7 @@ priv fn store_stage_review(path: str, review: DraftReview, status: TurnStatus) -
     result
 }
 
-priv fn store_review(path: str, mission_id: str) -> Option<SavedReview> needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error } {
+priv fn store_review(path: str, mission_id: str) -> Option<SavedReview> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> Option<SavedReview> {
@@ -701,7 +701,7 @@ priv fn store_review(path: str, mission_id: str) -> Option<SavedReview> needs { 
 /// is a stale proposal. This is also the recovery write for the case where Git
 /// applied the review but SQLite lost the acknowledgement: the coordinator
 /// recovers the existing commit from the Worktree adapter and persists it here.
-priv fn store_record_completion(path: str, key: ReviewKey, commit_oid: str) -> SavedReview needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn store_record_completion(path: str, key: ReviewKey, commit_oid: str) -> SavedReview needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if key.mission_id.is_empty() || key.attempt_id.is_empty() || key.proposal_id.is_empty() {
         fail Error.InvalidRequest
     }
@@ -764,7 +764,7 @@ priv fn saved_completion(tx: sql.Tx, mission_id: str) -> Option<CompletionRecord
 /// `before` is exclusive: a page starts strictly below it. The returned
 /// `before` is the page's oldest sequence when the page is full, so a caller
 /// can request the next older page with it; otherwise there is nothing older.
-priv fn store_activity(path: str, mission_id: str, before: Option<u64>, limit: u64) -> ActivityPage needs { std.sys.Fs, std.sys.Clock } fails { Error, sql.Error } {
+priv fn store_activity(path: str, mission_id: str, before: Option<u64>, limit: u64) -> ActivityPage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.tx(|mut tx: sql.Tx| -> ActivityPage {
@@ -802,7 +802,7 @@ priv fn pending(tx: sql.Tx) -> Option<(str, str)> needs { sql.Db } fails { sql.E
     .Some((mission_id, attempt_id))
 }
 
-pub fn next_run(path: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn next_run(path: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .StoreUnavailable }
     let result = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -816,7 +816,7 @@ pub fn next_run(path: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Clo
     result
 }
 
-pub fn read_event(path: str, mission_id: str, cursor: u64) -> host_blood.conversations.PollResult needs { std.sys.Fs, std.sys.Clock } {
+pub fn read_event(path: str, mission_id: str, cursor: u64) -> host_blood.conversations.PollResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .Unavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -837,7 +837,7 @@ pub fn read_event(path: str, mission_id: str, cursor: u64) -> host_blood.convers
     }
 }
 
-pub fn save_review(path: str, review: DraftReview) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn save_review(path: str, review: DraftReview) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     store_stage_review(path, review, .Completed) catch {
         Error.UnknownMission => fail .UnknownMission,
         Error.StaleAttempt => fail .StaleAttempt,
@@ -847,7 +847,7 @@ pub fn save_review(path: str, review: DraftReview) needs { std.sys.Fs, std.sys.C
     ()
 }
 
-pub fn save_confirmation(path: str, approved: ApprovedReview) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn save_confirmation(path: str, approved: ApprovedReview) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let approval_key = "${approved.review.key.mission_id}:${approved.review.key.attempt_id}:${approved.review.key.proposal_id}"
     let workflow_json = if approved.review.workflow_skills.len() == 4u64 {
         std.json.encode(approved.review.workflow_skills)
@@ -874,6 +874,6 @@ pub fn save_confirmation(path: str, approved: ApprovedReview) needs { std.sys.Fs
     result
 }
 
-pub fn stage_running_review(path: str, review: DraftReview) -> SavedReview needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn stage_running_review(path: str, review: DraftReview) -> SavedReview needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     store_stage_review(path, review, .Running)?
 }

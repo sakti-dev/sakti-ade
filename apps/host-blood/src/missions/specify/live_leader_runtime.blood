@@ -101,7 +101,7 @@ priv fn ll_classify(
     db_path: str,
     mission_id: str,
     turn_id: str,
-) -> Result<LeaderTurnAuthority, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<LeaderTurnAuthority, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if mission_id.is_empty() || turn_id.is_empty() {
         return .Err(.StaleTurn)
     }
@@ -252,7 +252,7 @@ pub fn turn_authority(
     db_path: str,
     mission_id: str,
     turn_id: str,
-) -> Result<LeaderTurnAuthority, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<LeaderTurnAuthority, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     ll_classify(db_path, mission_id, turn_id)
 }
 
@@ -262,7 +262,7 @@ pub fn current_leader_grant(
     db_path: str,
     mission_id: str,
     turn_id: str,
-) -> Result<LiveLeaderGrant, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<LiveLeaderGrant, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     match ll_classify(db_path, mission_id, turn_id) {
         .Ok(.Live { grant }) => .Ok(grant),
         .Ok(.Recovery) => .Err(.RecoveryReadOnly),
@@ -277,7 +277,7 @@ pub fn completed_leader_grant(
     db_path: str,
     mission_id: str,
     turn_id: str,
-) -> Result<LiveLeaderGrant, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<LiveLeaderGrant, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     match ll_classify(db_path, mission_id, turn_id) {
         .Ok(.Completed { grant }) => .Ok(grant),
         .Ok(.Recovery) => .Err(.RecoveryReadOnly),
@@ -375,7 +375,7 @@ pub fn leader_turn_capabilities(
     db_path: str,
     mission_id: str,
     turn_id: str,
-) -> Result<LeaderTurnCapabilities, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<LeaderTurnCapabilities, LiveLeaderError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if mission_id.is_empty() || turn_id.is_empty() {
         return .Err(.StaleTurn)
     }

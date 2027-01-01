@@ -813,7 +813,7 @@ pub fn reference_digest_bytes(bytes: Vec<u8>) -> str {
 // --- Public reads -----------------------------------------------------------
 
 /// `GET /v1/missions/{id}/specification/revisions/{n}`: one immutable revision.
-pub fn reference_revision(path: str, mission_id: str, number: u64) -> ReferenceRevision needs { std.sys.Fs, std.sys.Clock } fails { ReferenceError } {
+pub fn reference_revision(path: str, mission_id: str, number: u64) -> ReferenceRevision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ReferenceError } {
     if number == 0 {
         fail .InvalidRequest
     }
@@ -837,7 +837,7 @@ pub fn reference_revision(path: str, mission_id: str, number: u64) -> ReferenceR
 }
 
 /// `GET /v1/missions/{id}/specification/revisions/{n}/references`: pinned evidence.
-pub fn reference_preview(path: str, mission_id: str, number: u64) -> ReferencePreview needs { std.sys.Fs, std.sys.Clock } fails { ReferenceError } {
+pub fn reference_preview(path: str, mission_id: str, number: u64) -> ReferencePreview needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ReferenceError } {
     if number == 0 {
         fail .InvalidRequest
     }
@@ -1629,6 +1629,7 @@ priv fn ref_replay_preview(
 /// `PUT /v1/missions/{id}/specification/referenced-revision`: capture, persist and replay.
 pub fn save_referenced(path: str, mission_id: str, draft: ReferenceDraft) -> ReferenceSaveOutcome needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env,
+    std.sys.Random,
 } fails { ReferenceError } {
     if !valid_uuid(draft.request_id.clone()) || draft.expected_revision > 4294967295u64 {
         fail .InvalidRequest

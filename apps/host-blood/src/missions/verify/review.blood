@@ -100,7 +100,7 @@ priv struct ReviewRequest {
 
 /// The managed read-only reviewer without Code Mode tools. This is the
 /// fallback whenever the Code Mode helper is not configured.
-pub layer Reviewer.Acp: Reviewer needs { host_blood.agents.Adapter, std.sys.Clock, std.sys.Fs } {
+pub layer Reviewer.Acp: Reviewer needs { host_blood.agents.Adapter, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     fn review(input: Input) -> ReviewOutcome {
         ReviewOutcome { verdict: review_turn(input) }
     }
@@ -203,7 +203,7 @@ pub fn review_tools_note(code_db_available: bool) -> str {
 /// every path, pass or block.
 priv fn record_review_input(
     context_db: Option<str>, operation_id: Option<str>, request: host_blood.agents.RunRequest,
-) -> () needs { std.sys.Clock, std.sys.Fs } {
+) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let .Some(path) = context_db else { return }
     let .Some(operation) = operation_id else { return }
     let captured = host_blood.conversations.prepare_acp_input(request)
@@ -213,7 +213,7 @@ priv fn record_review_input(
 
 priv fn review_trace_update(
     context_db: Option<str>, operation_id: Option<str>, text: str,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let .Some(path) = context_db else { return }
     let .Some(operation) = operation_id else { return }
     host_blood.conversations.record_raw_update(
@@ -224,7 +224,7 @@ priv fn review_trace_update(
 
 priv fn review_trace_close(
     context_db: Option<str>, operation_id: Option<str>,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let .Some(path) = context_db else { return }
     let .Some(operation) = operation_id else { return }
     host_blood.conversations.close_raw_trace(path, operation, true, "Provider turn completed")
@@ -239,7 +239,7 @@ priv fn review_failure_code(code: str) -> str {
 priv layer ReviewTraceObserver(
     context_db: Option<str>,
     operation_id: Option<str>,
-): host_blood.agents.runtime.AgentObserver needs { std.sys.Fs, std.sys.Clock } {
+): host_blood.agents.runtime.AgentObserver needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn check_continue(_request_id: str, _checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
         .Continue
     }
@@ -272,7 +272,7 @@ priv layer ReviewTraceObserver(
     }
 }
 
-priv fn review_turn(input: Input) -> Verdict needs { host_blood.agents.Adapter, std.sys.Clock, std.sys.Fs } {
+priv fn review_turn(input: Input) -> Verdict needs { host_blood.agents.Adapter, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let request = host_blood.agents.RunRequest {
         request_id: input.build.build_id.clone(),
         effective_selection: host_blood.agents.managed_default(),
@@ -338,6 +338,7 @@ priv fn review_turn_tools(
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
     std.sys.Clock, std.sys.Fs,
+    std.sys.Random,
 } {
     let project_ids: Vec<str> = [input.build.deliverable.project_id.clone()]
     let binding = host_blood.toolkits.codemode.ToolkitBinding {

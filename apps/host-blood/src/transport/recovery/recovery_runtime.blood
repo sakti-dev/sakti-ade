@@ -80,7 +80,7 @@ priv fn recovery_route_for_action(action: str, ctx: RequestCtx) -> Option<str> n
     }
 }
 
-priv layer MultiWorkerCancellation(path: str, claim: host_blood.missions.work_slices.Claim): host_blood.toolkits.codemode.Cancellation needs { std.sys.Fs, std.sys.Clock } {
+priv layer MultiWorkerCancellation(path: str, claim: host_blood.missions.work_slices.Claim): host_blood.toolkits.codemode.Cancellation needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn requested(scope: host_blood.contracts.RunScope) -> bool {
         if scope.mission_id != claim.build.mission_id || scope.attempt_id != claim.attempt_id { return true }
         host_blood.missions.delivery.worker_stop_requested(path, claim) ?? true
@@ -89,6 +89,7 @@ priv layer MultiWorkerCancellation(path: str, claim: host_blood.missions.work_sl
 
 pub fn worker_permission_wire(path: str, method: str, mission: str, attempt: str, permission: Option<str>, text: str) -> str needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     let .Some(permission_id) = permission else {
         if method != "GET" { return iroh_error(405, "method_not_allowed") }

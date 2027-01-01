@@ -83,6 +83,7 @@ priv fn chat_stream_snapshot(
     path: str, scope: str, id: str, before: Option<u64>,
 ) -> Option<ChatStreamSnapshot> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { ChatStreamError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     try {
@@ -183,7 +184,7 @@ priv fn chat_stream_snapshot(
 // paths so the existing Onboarding and Specify adapters keep ownership.
 pub fn chat_stream_snapshot_route(
     method: str, path: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let split = path.split("?")
     let base = split[0]
     if !base.starts_with("/v1/chat-stream/") { return .None }
@@ -214,7 +215,7 @@ pub fn chat_stream_snapshot_route(
 // Environment-bound poll helper for parent wiring in `poll_subscription`.
 pub fn chat_stream_poll_env(
     subscription: host_blood.conversations.Subscription, cursor: u64,
-) -> host_blood.conversations.PollResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+) -> host_blood.conversations.PollResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let path = chat_stream_db_path() ?? return .Unavailable
     chat_stream_poll(path, subscription, cursor)
 }
@@ -224,7 +225,7 @@ pub fn chat_stream_poll_env(
 // result at the head, or resync when the next contiguous frame is missing.
 pub fn chat_stream_poll(
     path: str, subscription: host_blood.conversations.Subscription, cursor: u64,
-) -> host_blood.conversations.PollResult needs { std.sys.Fs, std.sys.Clock } {
+) -> host_blood.conversations.PollResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if subscription.type != "subscribe"
         || !chat_stream_scope(subscription.scope.clone())
         || !chat_stream_valid_id(subscription.id.clone())

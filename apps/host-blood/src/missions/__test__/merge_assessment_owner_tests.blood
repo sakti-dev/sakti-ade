@@ -153,7 +153,7 @@ priv fn mat_leader() -> host_blood.contracts.Selection {
     }
 }
 
-priv fn mat_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mat_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
@@ -161,13 +161,13 @@ priv fn mat_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } 
 
 priv fn mat_exec_params(
     path: str, statement: str, params: [sql.Val],
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn mat_seed(path: str, spec: MatSeed) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mat_seed(path: str, spec: MatSeed) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(MA_SCHEMA)?
     let leader = mat_leader()
@@ -330,7 +330,7 @@ priv fn mat_seed(path: str, spec: MatSeed) needs { std.sys.Fs, std.sys.Clock } f
     }
 }
 
-priv fn mat_park(path: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mat_park(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     mat_exec(path.clone(), "UPDATE lifecycle_state SET version=6, blocker=NULL")?
     mat_exec(path, "UPDATE mission_merge_operations SET state='awaiting_approval' WHERE operation_id='${MA_OP}'")?
     mat_exec(path, "UPDATE mission_merge_steps SET state='aborted', error_code='assessment_parked' WHERE operation_id='${MA_OP}'")?
@@ -343,7 +343,7 @@ priv fn mat_add_receipt(
     target_branch: str,
     reviewed_commit: str,
     merged_commit: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     mat_exec_params(
         path,
         "INSERT INTO lifecycle_merged_projects(build_id,project_id,review_id,target_branch,reviewed_mission_commit,merged_commit)
@@ -675,7 +675,7 @@ test "merge assessment rebuilds live and parked assignment with exact inputs" {
     }
 }
 
-priv fn mat_db_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn mat_db_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let found: Option<str> = sql.scalar_opt<str>(statement, [])?
         found

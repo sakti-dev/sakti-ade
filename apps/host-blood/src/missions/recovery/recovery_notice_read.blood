@@ -291,7 +291,7 @@ pub fn worker_recovery_read(
     mission: str,
     slice_id: str,
     attempt_id: str,
-) -> WorkerRecoveryResult needs { std.sys.Fs, std.sys.Clock } fails {
+) -> WorkerRecoveryResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails {
     WorkerRecoveryReadError,
 } {
     if !host_blood.missions.workers.attempt_details.canonical_uuid(mission.clone())

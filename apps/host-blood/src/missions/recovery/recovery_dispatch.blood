@@ -31,6 +31,7 @@ priv fn request_recovery_advice(
     claim: WorkerRecoveryClaim,
 ) -> Option<host_blood.toolkits.codemode.WorkerAssessmentAdvice> needs {
     std.sys.Fs, std.sys.Clock, WorkerRecoveryAdviser,
+    std.sys.Random,
 } fails { WorkerRecoveryError } {
     if WorkerRecoveryAdviser.stopped() { return .None }
     if !worker_recovery_still_claimed(db_path, claim)? { return .None }

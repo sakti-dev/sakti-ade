@@ -45,7 +45,7 @@ priv struct ReviewCurrentRow {
     pub review_id: Option<str>,
 }
 
-pub fn next_review(path: str) -> Option<ReviewJob> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn next_review(path: str) -> Option<ReviewJob> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let job = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -89,7 +89,7 @@ pub fn next_review(path: str) -> Option<ReviewJob> needs { std.sys.Fs, std.sys.C
     job
 }
 
-pub fn begin_review(path: str, graph: Graph) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn begin_review(path: str, graph: Graph) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let graph_json = std.json.encode(graph.clone())
     let changed = try {
@@ -107,7 +107,7 @@ pub fn begin_review(path: str, graph: Graph) -> bool needs { std.sys.Fs, std.sys
     changed == 1i64
 }
 
-pub fn save_review(path: str, review: Review) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn save_review(path: str, review: Review) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let phase = match review.verdict {
         .Passed => "in_review",
         .ChangesRequested { .. } => "changes_requested",
@@ -120,7 +120,7 @@ pub fn save_review(path: str, review: Review) -> () needs { std.sys.Fs, std.sys.
     )?
 }
 
-pub fn review_view(path: str, build_id: str) -> Option<ReviewView> needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn review_view(path: str, build_id: str) -> Option<ReviewView> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let view = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -169,7 +169,7 @@ pub fn review_view(path: str, build_id: str) -> Option<ReviewView> needs { std.s
     view
 }
 
-pub fn queue_review(path: str, build_id: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn queue_review(path: str, build_id: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     review_write(path,
         sql"UPDATE blood_multi_reviews SET phase='retry',review_json=NULL WHERE build_id=${build_id.clone()}
             AND (phase='verify_blocked' OR (phase='in_review' AND json_extract(review_json,'$.review_id') IN
@@ -189,6 +189,7 @@ pub fn retry_multi_review_command(
     request: host_blood.missions.verify.ReviewCommandRequest,
 ) -> host_blood.missions.verify.ReviewCommandOutcome needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { host_blood.missions.verify.ReviewCommandError } {
     if !host_blood.missions.specify.valid_uuid(mission_id.clone())
         || !host_blood.missions.specify.valid_uuid(build_id.clone())
@@ -272,7 +273,7 @@ pub fn retry_multi_review_command(
     outcome
 }
 
-pub fn recover_reviews(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+pub fn recover_reviews(path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -283,7 +284,7 @@ pub fn recover_reviews(path: str) -> () needs { std.sys.Fs, std.sys.Clock } fail
     }
 }
 
-priv fn review_write(path: str, query: sql.Query) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+priv fn review_write(path: str, query: sql.Query) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail Error.StoreUnavailable }
     let changed = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -297,6 +298,7 @@ priv fn review_write(path: str, query: sql.Query) -> () needs { std.sys.Fs, std.
 
 priv fn poll_worker_read(path: str, build_id: str, cursor: u64) -> Option<host_blood.conversations.PollResult> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let found = sql.scalar_opt<i64>(
@@ -324,7 +326,7 @@ priv fn poll_worker_read(path: str, build_id: str, cursor: u64) -> Option<host_b
 }
 
 /// Durable Worker activity shares the legacy journal and Build identity.
-pub fn poll_worker(path: str, build_id: str, cursor: u64) -> Option<host_blood.conversations.PollResult> needs { std.sys.Fs, std.sys.Clock } {
+pub fn poll_worker(path: str, build_id: str, cursor: u64) -> Option<host_blood.conversations.PollResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(path) ?? false) { return .Some(.Unavailable) }
     let result = try { poll_worker_read(path, build_id, cursor)? } catch {
         _ => return .Some(.Unavailable),

@@ -45,14 +45,26 @@ let
   bloodRegexSource = pkgs.fetchFromGitHub {
     owner = "anomalyco";
     repo = "blood";
-    rev = "2d107f137191b2c89b36998034017627a48fbf34";
-    hash = "sha256-fkkoHXXP4HP/PY4C1gzUXuVzPj5fdqMgUkXZyRf23iE=";
+    rev = "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309";
+    hash = "sha256-mNEDNGkjpdnr6GSf2+1aE/WUVuHYuYtnAm8KtZ4uTrk=";
   };
   bsqliteSource = pkgs.fetchgit {
     url = "https://github.com/anomalyco/blood.git";
-    rev = "427981f4d5a53da52eaa1f70b75170bd23c2de46";
+    rev = "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309";
     leaveDotGit = true;
-    sha256 = "sha256-IW4JihF0sn76jbwJNj6AFhGnezMf6l/TTRLkh4XCOU8=";
+    sha256 = "sha256-7orOnZYMZQuOj59oZ4hmfYthmuQDb7df6oMO2QB0DD0=";
+  };
+  # Pinned prebuilt AWS-LC archive declared by pkg/tls/awslc in Blood v0.0.30.
+  awslcAsset = if pkgs.stdenv.hostPlatform.isAarch64 then {
+    name = "awslc-5.19.0-1-linux-arm64.tar.gz";
+    sha256 = "8d3902b923943a9a4cf76be7bf098371cb8715a414f749769859d94f01a56699";
+  } else {
+    name = "awslc-5.19.0-1-linux-x64.tar.gz";
+    sha256 = "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597";
+  };
+  awslcArchive = pkgs.fetchurl {
+    url = "https://anoma.ly/release/awslc/files/${awslcAsset.sha256}/${awslcAsset.name}";
+    inherit (awslcAsset) sha256;
   };
 
   host = pkgs.rustPlatform.buildRustPackage {
@@ -87,22 +99,38 @@ let
         ../apps/host-blood/src
         ../apps/workspace-layer/package.blood
         ../apps/workspace-layer/src
+        ../packages/eval-trace/package.blood
+        ../packages/eval-trace/src
+        ../packages/sakti-eval-sdk/package.blood
+        ../packages/sakti-eval-sdk/src
       ];
     };
     nativeBuildInputs = [ blood pkgs.git ];
     buildPhase = ''
       runHook preBuild
-      export HOME="$TMPDIR/home" BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1
+      export HOME="$TMPDIR/home" BLOOD_TOOLCHAIN=local
       export BLOOD_PKG_CACHE="$TMPDIR/blood-pkgs"
       mkdir -p "$HOME" "$BLOOD_PKG_CACHE" "$TMPDIR/official" "$TMPDIR/build"
       cp -R ${bsqliteSource}/. "$TMPDIR/official"
       chmod -R u+w "$TMPDIR/official"
-      git -C "$TMPDIR/official" tag -f v0.0.25 HEAD
+      git -C "$TMPDIR/official" tag -f v0.0.30 HEAD
       export BLOOD_PKG_OFFICIAL_REPO="file://$TMPDIR/official"
+      # Pre-stage pkg/tls/awslc native archive for offline builds.
+      awslc_stage="$TMPDIR/awslc-stage"
+      awslc_slot="$BLOOD_PKG_CACHE/native/${awslcAsset.sha256}"
+      mkdir -p "$awslc_stage" "$awslc_slot"
+      tar -xzf ${awslcArchive} -C "$awslc_stage"
+      if [ -d "$awslc_stage/include" ] || [ -d "$awslc_stage/lib" ]; then
+        cp -R "$awslc_stage/." "$awslc_slot/"
+      else
+        cp -R "$awslc_stage"/*/. "$awslc_slot/"
+      fi
+      printf '%s\n' '${awslcAsset.sha256}' > "$awslc_slot/.archive-sha256"
       cp -R "$src/." "$TMPDIR/build"
       chmod -R u+w "$TMPDIR/build"
       cd "$TMPDIR/build"
       blood pkg fetch
+      export BLOOD_OFFLINE=1
       blood load --stage-only .
       blood build host_blood.main -o sakti-host-blood
       runHook postBuild

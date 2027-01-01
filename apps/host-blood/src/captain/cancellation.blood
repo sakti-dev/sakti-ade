@@ -28,7 +28,7 @@ priv struct CancelTargetRow {
 /// journal event commit atomically. The terminal rows keep the existing
 /// `host_interrupted` vocabulary required by Reylo; the receipt records that
 /// this interruption was an explicit cancel.
-pub fn cancel_plan_turn(path: str, turn_request_id: str, request: PlanCancelRequest, ts_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { PlanCancelError } {
+pub fn cancel_plan_turn(path: str, turn_request_id: str, request: PlanCancelRequest, ts_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { PlanCancelError } {
     let .Some(request_id) = request_uuid(request.request_id) else {
         fail .InvalidRequest
     }

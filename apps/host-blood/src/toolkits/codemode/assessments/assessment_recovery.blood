@@ -306,6 +306,7 @@ priv fn ar_load_candidate_sql(
     path: str, session_id: str,
 ) -> Option<AssessmentRecoveryCandidate> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { AssessmentRecoveryError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let result = try {
@@ -332,6 +333,7 @@ pub fn assessment_recovery_no_effects(
     path: str, attempt_id: str,
 ) -> bool needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { AssessmentRecoveryError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let flag = try {
@@ -480,6 +482,7 @@ pub fn observe_assessment_recovery_candidate(
     path: str, session_id: str,
 ) -> Option<AssessmentRecoveryCandidate> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { AssessmentRecoveryError } {
     if !host_blood.util.valid_uuid_v4_exact(session_id.clone()) { return .None }
     ar_load_candidate_sql(path, session_id)?
@@ -491,6 +494,7 @@ pub fn list_assessment_recovery_candidates(
     path: str,
 ) -> Vec<AssessmentRecoveryCandidate> needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { AssessmentRecoveryError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail .Unavailable }
     let ids = try {

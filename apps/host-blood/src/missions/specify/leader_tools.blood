@@ -277,7 +277,7 @@ pub fn orchestration_status(
     db_path: str,
     mission_id: str,
     build_id: str,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { LeaderToolError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LeaderToolError } {
     if mission_id.is_empty() || build_id.is_empty() { return "{\"error\":\"stale\"}" }
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) { fail .StoreUnavailable }
     try {
@@ -443,7 +443,7 @@ pub fn leader_worker_message(
     build_id: str,
     message: LeaderWorkerMessage,
     ts_ms: u64,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { LeaderToolError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LeaderToolError } {
     if mission_id.is_empty() || build_id.is_empty() { fail .InvalidRequest }
     try {
 
@@ -542,7 +542,7 @@ pub fn worker_message(
     build_id: str,
     args_json: str,
     ts_ms: u64,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { LeaderToolError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LeaderToolError } {
     let message = parse_leader_message(args_json) ?? fail .InvalidRequest
     leader_worker_message(db_path, mission_id, build_id, message, ts_ms)?
 }
@@ -819,7 +819,7 @@ priv fn lt_manage_prepare(
     request: ManageRequest,
     args_json: str,
     ts_ms: u64,
-) -> ManageStage needs { std.sys.Fs, std.sys.Clock } fails { LeaderToolError } {
+) -> ManageStage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LeaderToolError } {
     try {
 
         provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
@@ -1495,7 +1495,7 @@ pub fn work_slice_manage(
     build_id: str,
     args_json: str,
     ts_ms: u64,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { LeaderToolError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LeaderToolError } {
     let .Some(request) = lt_manage_request(args_json.clone()) else {
         return "{\"error\":\"invalid\"}"
     }
@@ -1591,7 +1591,7 @@ priv fn lt_complete_prepare(
     request: ManageRequest,
     args_json: str,
     ts_ms: u64,
-) -> CompleteStage needs { std.sys.Fs, std.sys.Clock } fails { LeaderToolError } {
+) -> CompleteStage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { LeaderToolError } {
     try {
 
         provide { sql.sqlite.Open(db_path.clone(), host_blood.db.db_open_options()) } {
@@ -1735,6 +1735,7 @@ pub fn complete_takeover_manage(
     std.sys.Fs, std.sys.Clock, host_blood.missions.workers.Checkpoint,
     host_blood.projects.Store,
     std.sys.Process, std.sys.Env,
+    std.sys.Random,
 } fails { LeaderToolError } {
     let .Some(request) = lt_manage_request(args_json.clone()) else {
         return "{\"error\":\"invalid\"}"
@@ -1913,6 +1914,7 @@ pub layer LeaderCoordinationTools(
     std.sys.Clock, std.sys.Fs, host_blood.missions.workers.Checkpoint,
     host_blood.projects.Store, host_blood.projects.onboarding.Review,
     std.sys.Process, std.sys.Env,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
@@ -2130,7 +2132,7 @@ priv fn leader_board_post(
     build_id: str,
     args_json: str,
     ts_ms: u64,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if build_id.is_empty() { return .Err("leader_authority_denied".clone()) }
     if args_json.len() > 16384u64 { return .Err("invalid_request".clone()) }
     let args = std.json.decode<host_blood.missions.board.BoardPostArgs>(args_json) ?? return .Err("invalid_request".clone())
@@ -2159,7 +2161,7 @@ priv fn leader_board_read(
     db_path: str,
     build_id: str,
     args_json: str,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if build_id.is_empty() { return .Ok("{\"head_seq\":0,\"posts\":[]}".clone()) }
     if args_json.len() > 4096u64 { return .Err("invalid_request".clone()) }
     let args = std.json.decode<host_blood.missions.board.BoardReadArgs>(args_json) ?? return .Err("invalid_request".clone())

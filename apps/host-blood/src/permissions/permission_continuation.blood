@@ -199,6 +199,7 @@ pub layer RestrictedWorkerTools(db_path: str, run: host_blood.contracts.Permissi
     host_blood.toolkits.codemode.ToolDispatcher,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,

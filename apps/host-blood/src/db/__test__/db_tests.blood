@@ -10,7 +10,7 @@ priv struct DbTestItem {
 }
 
 test "db open options, error helpers, and nullable text bindings work with sql.sqlite" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
         let opts = db_open_options()
         assert opts.readers == 0u64
         assert opts.busy_ms == DB_DEFAULT_BUSY_MS

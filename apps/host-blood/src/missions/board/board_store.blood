@@ -700,7 +700,7 @@ pub fn take_board_steer(
     attempt_id: str,
     generation: u64,
     ts_ms: u64,
-) -> Option<TakenBoardSteer> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<TakenBoardSteer> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !(std.sys.Fs.exists(db_path.clone()) ?? false) { return .None }
     match try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
@@ -902,7 +902,7 @@ pub fn take_board_notice(
     build_id: str,
     recipient: BoardRecipient,
     ts_ms: u64,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if build_id.is_empty() || !(std.sys.Fs.exists(db_path.clone()) ?? false) { return .None }
     match try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
@@ -1028,7 +1028,7 @@ pub fn build_worker_board_digest(
     attempt_id: str,
     project_id: str,
     ts_ms: u64,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if build_id.is_empty() || !(std.sys.Fs.exists(db_path.clone()) ?? false) { return .None }
     match try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {

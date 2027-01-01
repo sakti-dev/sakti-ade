@@ -58,6 +58,7 @@ priv layer WorkerToolkitAuthority(
     path: str, claim: host_blood.missions.work_slices.Claim, expected_mode: host_blood.contracts.PermissionMode,
 ): host_blood.toolkits.codemode.ToolkitAuthority needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn binding(scope: host_blood.contracts.RunScope) -> host_blood.toolkits.codemode.ToolkitBinding fails {
         host_blood.toolkits.codemode.ToolkitError,

@@ -64,7 +64,7 @@ priv fn ta_worktree(repo: str, data: str, base: str) -> str needs {
     path
 }
 
-priv fn ta_seed(path: str, repo: str, base: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ta_seed(path: str, repo: str, base: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script("CREATE TABLE projects(project_id TEXT PRIMARY KEY NOT NULL,name TEXT NOT NULL,root_path TEXT NOT NULL,common_dir TEXT UNIQUE NOT NULL);")?
         let _ = sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
@@ -223,14 +223,14 @@ priv fn ta_seed(path: str, repo: str, base: str) needs { std.sys.Fs, std.sys.Clo
     }
 }
 
-priv fn ta_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ta_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec_script(statement)?
         ()
     }
 }
 
-priv fn ta_count(path: str, statement: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ta_count(path: str, statement: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         let .Some(number) = value else { return 0u64 }
@@ -256,6 +256,7 @@ priv fn ta_resolve(
     host_blood.projects.onboarding.Review,
     host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     resolve_takeover_mount(db, scope, project_id)
 }

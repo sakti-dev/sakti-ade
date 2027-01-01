@@ -141,7 +141,7 @@ priv fn worker_chat_handoff_attempt(query: Option<str>) -> Option<str> {
 // Route one Worker conversation request, returning `.None` for unowned paths.
 pub fn worker_chat_route(
     method: str, path: str, text: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let raw_parts = path.split("?")
     let base = raw_parts[0]
     let query: Option<str> = if raw_parts.len() >= 2u64 {

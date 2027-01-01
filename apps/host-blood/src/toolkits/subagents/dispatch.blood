@@ -862,6 +862,7 @@ priv layer ExploreObserver(
     raw_completed: view std.sync.Shared<std.sync.Mutex<bool>>,
 ): host_blood.agents.runtime.AgentObserver needs {
     SubagentHost, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn check_continue(_request_id: str, _checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
         if child_stopped(
@@ -949,6 +950,7 @@ priv fn run_turn(
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
     std.sys.Clock, std.sys.Fs,
+    std.sys.Random,
 } {
     if child_stopped(
         prepared.parent,
@@ -1078,6 +1080,7 @@ pub fn dispatch(
     host_blood.toolkits.codemode.ProviderCodeMode,
     std.sys.Clock,
     std.sys.Fs,
+    std.sys.Random,
 } fails { DispatchError } {
     if !SubagentHost.parent_current(parent_copy(parent_grant.parent), parent_grant.parent_stamp.clone()) {
         fail .ParentRevalidationFailed
@@ -1092,6 +1095,7 @@ pub fn dispatch(
 pub fn dispatch_prepared(path: str, prepared: PreparedChild) -> DispatchReply needs {
     SubagentJournal, SubagentHost, host_blood.agents.Adapter, host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode, std.sys.Clock, std.sys.Fs,
+    std.sys.Random,
 } fails { DispatchError } {
     if !SubagentHost.parent_current(parent_copy(prepared.parent), prepared.parent_stamp.clone()) {
         fail .ParentRevalidationFailed
@@ -1208,6 +1212,7 @@ pub fn run_background(job: BackgroundJob) -> BackgroundOutcome needs {
     host_blood.agents.AcpReply,
     host_blood.toolkits.codemode.ProviderCodeMode,
     std.sys.Clock, std.sys.Fs,
+    std.sys.Random,
 } fails { DispatchError } {
     let prepared = job.prepared
     let claimed = SubagentJournal.claim(

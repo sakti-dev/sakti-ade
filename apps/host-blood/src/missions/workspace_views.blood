@@ -102,6 +102,7 @@ pub layer host_blood.toolkits.workspace.MissionWorkspace.Sqlite(path: str, data_
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
+    std.sys.Random,
 } {
     fn members(mission_id: str) -> Vec<host_blood.toolkits.workspace.WorkspaceMember> fails { host_blood.toolkits.workspace.ViewError } {
         ws_members_at(path, data_dir, mission_id) catch {
@@ -148,6 +149,7 @@ pub layer host_blood.toolkits.workspace.MissionWorkspace.Sqlite(path: str, data_
 priv fn ws_members_at(path: str, data_dir: str, mission_id: str) -> Vec<host_blood.toolkits.workspace.WorkspaceMember> needs {
     host_blood.toolkits.workspace.RegisteredWorkspace,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
     if !host_blood.missions.specify.valid_uuid(mission_id) {
         fail host_blood.toolkits.workspace.ViewError.InvalidRequest
@@ -166,6 +168,7 @@ priv fn ws_members_at(path: str, data_dir: str, mission_id: str) -> Vec<host_blo
 priv fn ws_project_at(path: str, data_dir: str, key: ProjectKey) -> host_blood.toolkits.workspace.WorkspaceMember needs {
     host_blood.toolkits.workspace.RegisteredWorkspace,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
     if !host_blood.missions.specify.valid_uuid(key.mission_id) || !host_blood.missions.specify.valid_uuid(key.project_id) {
         fail host_blood.toolkits.workspace.ViewError.InvalidRequest
@@ -248,6 +251,7 @@ priv fn ws_changes_at(path: str, data_dir: str, mission_id: str) -> host_blood.t
     host_blood.toolkits.workspace.WorkspaceRead,
     host_blood.toolkits.workspace.RegisteredWorkspace,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, host_blood.toolkits.workspace.ViewError } {
     if !host_blood.missions.specify.valid_uuid(mission_id) {
         fail host_blood.toolkits.workspace.ViewError.InvalidRequest

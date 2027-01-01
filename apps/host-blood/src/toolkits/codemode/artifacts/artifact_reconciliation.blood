@@ -37,6 +37,7 @@ pub fn reconcile_overflow_artifacts(
     root: str,
 ) -> ArtifactReconcileResult needs {
     std.sys.Fs, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } fails { ArtifactReconcileError } {
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {

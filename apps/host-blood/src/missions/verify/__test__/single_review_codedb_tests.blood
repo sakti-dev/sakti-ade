@@ -450,6 +450,7 @@ test "single verify codedb: tool turn grants only Verify role tools under the Ho
         host_blood.agents.Granted,
         SrRuntime,
         host_blood.toolkits.codemode.NoCancellation,
+        std.sys.Random.Live,
     } {
         review_turn_tools(input, scope, true, state)
     }
@@ -494,6 +495,7 @@ test "single verify codedb: tool turn advertises scan-only grant without CodeDB"
         host_blood.agents.Granted,
         SrRuntime,
         host_blood.toolkits.codemode.NoCancellation,
+        std.sys.Random.Live,
     } {
         review_turn_tools(input, scope, false, state)
     }
@@ -529,6 +531,7 @@ test "single verify codedb: tool turn preserves reply limits and closes on every
     defer std.sync.Shared.release_mutex(move state)
     provide {
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.sys.MemFs,
         SrAdapter(oversized),
         host_blood.agents.Granted,
@@ -543,6 +546,7 @@ test "single verify codedb: tool turn preserves reply limits and closes on every
     defer std.sync.Shared.release_mutex(move broken)
     provide {
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.sys.MemFs,
         SrAdapter(broken),
         host_blood.agents.Granted,

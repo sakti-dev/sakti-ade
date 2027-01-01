@@ -37,7 +37,7 @@ priv layer TurnAccess(config: MountConfig): host_blood.toolkits.workspace.Access
 
 /// A completed Mission keeps the saved Project worktrees readable but never
 /// writable, even through the shared Workspace Files layer.
-priv layer ReadOnlyTurnAccess(path: str, config: MountConfig): host_blood.toolkits.workspace.Access needs { std.sys.Fs, std.sys.Clock } {
+priv layer ReadOnlyTurnAccess(path: str, config: MountConfig): host_blood.toolkits.workspace.Access needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn mount(scope: host_blood.contracts.RunScope, project_id: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
         if completed_leader_grant(path, scope.mission_id, scope.attempt_id).is_err() {
             fail .StaleAttempt
@@ -74,6 +74,7 @@ priv layer CompletedLeaderCodeDbAccess(
 ): host_blood.toolkits.codemode.CodeDbAccess needs {
     std.sys.Clock, std.sys.Fs,
     host_blood.toolkits.workspace.MissionWorkspace,
+    std.sys.Random,
 } {
     fn grant(
         scope: host_blood.contracts.RunScope,
@@ -376,7 +377,7 @@ priv struct LeaderWriteProject {
     pub project: Option<str> = .None,
 }
 
-priv fn leader_tool_project(db: str, mission: str, args: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn leader_tool_project(db: str, mission: str, args: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let input = std.json.decode<LeaderWriteProject>(args) ?? return .None
     if input.project is .Some(project) { return .Some(project.clone()) }
     let projects = saved_members(db, mission) ?? return .None
@@ -392,6 +393,7 @@ pub layer ApprovedLeaderWorkspace(
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     fn mount(
         scope: host_blood.contracts.RunScope, project_id: str,
@@ -414,6 +416,7 @@ priv layer LiveLeaderCodeDbAccess(db: str): host_blood.toolkits.codemode.CodeDbA
     host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } {
     fn grant(
         scope: host_blood.contracts.RunScope, project_id: str,
@@ -446,6 +449,7 @@ pub layer LeaderWriteTools(
     Specify, host_blood.projects.Store, host_blood.projects.CheckoutResolver,
     host_blood.projects.onboarding.Review, host_blood.projects.onboarding.DraftRoot,
     std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
@@ -567,6 +571,7 @@ priv layer LeaderTakeoverTools(db: str, projects: Vec<str>): host_blood.toolkits
     host_blood.toolkits.workspace.Files,
     host_blood.skills.Registry, host_blood.skills.SkillInstall,
     host_blood.agents.Catalog, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn invoke(scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall) -> host_blood.toolkits.codemode.ToolReply {
         match call.name {
@@ -585,7 +590,7 @@ priv layer LeaderTakeoverTools(db: str, projects: Vec<str>): host_blood.toolkits
 
 priv fn leader_observation_reply(
     path: str, scope: host_blood.contracts.RunScope, call: host_blood.toolkits.codemode.ToolCall,
-) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs, std.sys.Clock } {
+) -> host_blood.toolkits.codemode.ToolReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let value = host_blood.toolkits.worker_observation.observe(
         path, .Specify, scope.attempt_id, .Some(scope.mission_id.clone()), [], call.name, call.args_json,
     ) ?? return refused("leader_state_unavailable")
@@ -608,6 +613,7 @@ priv layer CompletedLeaderTools(
     host_blood.skills.SkillInstall,
     host_blood.toolkits.codemode.CodeDbAccess,
     host_blood.toolkits.codemode.CodeDbBackend,
+    std.sys.Random,
 } {
     fn invoke(
         scope: host_blood.contracts.RunScope,
@@ -783,7 +789,8 @@ priv fn provision_mount(root: str, draft_id: str, checkout: host_blood.projects.
 /// or root is refused as an alias.
 priv fn prepare_mount(db: str, data_dir: str, mission_id: str) -> MountConfig needs {
     host_blood.projects.Store, host_blood.projects.onboarding.Review,
-    host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock
+    host_blood.projects.CheckoutResolver, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock,
+    std.sys.Random,
 } fails { StoreError } {
     let members = saved_members(db, mission_id)?
     if members.is_empty() {
@@ -833,7 +840,7 @@ priv fn prepare_mount(db: str, data_dir: str, mission_id: str) -> MountConfig ne
     MountConfig { mounts }
 }
 
-priv fn recovery_context(path: str, job: QueuedJob) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+priv fn recovery_context(path: str, job: QueuedJob) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail StoreError.Unavailable }
     let outcome = try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
@@ -886,6 +893,7 @@ priv layer SpecifyLeaderObserver(
     tracing: bool,
 ): host_blood.agents.runtime.AgentObserver needs {
     Store, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn check_continue(_request_id: str, checkpoint: str) -> host_blood.agents.runtime.ObserverAction {
         if checkpoint != host_blood.agents.runtime.CHECKPOINT_LOOP_TOP { return .Continue }
@@ -950,7 +958,8 @@ priv layer SpecifyLeaderObserver(
 }
 
 priv fn run_agent(path: str, job: QueuedJob, turn: TurnRecord, binding: str, context: Option<str>, required: str, tools: Vec<str>) -> Terminal needs {
-    Store, host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode, std.sys.Clock, std.sys.Fs
+    Store, host_blood.agents.Adapter, host_blood.agents.AcpReply, host_blood.toolkits.codemode.ProviderCodeMode, std.sys.Clock, std.sys.Fs,
+    std.sys.Random,
 } {
     let scope = host_blood.contracts.RunScope { mission_id: job.mission_id.clone(), attempt_id: job.turn_id.clone() }
     let shell_allowed = host_blood.toolkits.codemode.role_shell_allowed(host_blood.contracts.ToolkitRole.Specify)
@@ -1023,6 +1032,7 @@ pub fn tick(config: RunConfig, recover: bool) -> i32 needs {
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
     std.sys.Random, std.sys.TlsRoots, http.HostLookup,
     std.os.Libc, host_blood.toolkits.scripts.ScriptBridge,
+    tls.Tls,
 } {
     provide {
         Store.Sqlite(config.db), Specify.Live,
@@ -1076,6 +1086,7 @@ priv fn run_job(config: RunConfig, job: QueuedJob, turn: TurnRecord) -> Terminal
     host_blood.toolkits.scripts.ScriptBridge,
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
     std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     let context = recovery_context(config.db, job) ?? return .Failed { code: "store_unavailable" }
     let authority = if context.is_some() { LeaderTurnAuthority.Recovery } else {
@@ -1136,7 +1147,8 @@ priv fn run_leader_job(
     host_blood.projects.onboarding.Review,
     host_blood.toolkits.scripts.ScriptBridge,
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
-    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
     let capabilities: Option<LeaderTurnCapabilities> = if context.is_some() {
@@ -1239,7 +1251,8 @@ priv fn run_completed_leader_job(
 ) -> Terminal needs {
     Store, Specify, host_blood.projects.CheckoutResolver,
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock,
-    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc
+    std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.os.Libc,
+    tls.Tls,
 } {
     let id = std.Uuid.v4() ?? return .Failed { code: "harness_failed" }
     let projects = saved_members(config.db, job.mission_id) ?? return .Failed { code: "store_unavailable" }

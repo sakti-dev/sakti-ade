@@ -16,6 +16,7 @@ pub service CodemodeApi {
 
 pub layer CodemodeApi.Live: CodemodeApi needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc,
+    std.sys.Random,
 } {
     fn decide_approval(approval_id: str, req: http.Request) -> http.Response {
         let ctx = iroh_req_ctx(req, [RouteParam { name: "approval_id", value: approval_id.clone() }])
@@ -45,6 +46,7 @@ pub service ConversationContextApi {
 
 pub layer ConversationContextApi.Live: ConversationContextApi needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } {
     fn workers(id: str, req: http.Request) -> http.Response {
         let ctx = iroh_req_ctx(req, [RouteParam { name: "id", value: id.clone() }])

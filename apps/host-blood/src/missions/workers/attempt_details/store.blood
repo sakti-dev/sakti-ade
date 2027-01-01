@@ -126,6 +126,7 @@ pub struct AttemptDetail {
 
 pub fn blockers(path: str, mission: str) -> MissionBlockers needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { Error } {
     if !canonical_uuid(mission) {
         fail .InvalidRequest
@@ -145,7 +146,7 @@ pub fn history(
     slice_id: str,
     cursor: Option<str>,
     limit: u64,
-) -> SliceAttempts needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> SliceAttempts needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !canonical_uuid(mission) || !valid_slice_id(slice_id) || limit < 1 || limit > 100 {
         fail .InvalidRequest
     }
@@ -168,7 +169,7 @@ pub fn detail(
     mission: str,
     slice_id: str,
     attempt_id: str,
-) -> AttemptDetail needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+) -> AttemptDetail needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     if !canonical_uuid(mission) || !valid_slice_id(slice_id) || !canonical_uuid(attempt_id) {
         fail .InvalidRequest
     }
@@ -1795,6 +1796,7 @@ priv fn ad_single_history_ids(
 
 priv fn ad_blockers(path: str, mission: str) -> MissionBlockers needs {
     std.sys.Fs, std.sys.Clock,
+    std.sys.Random,
 } fails { sql.Error, Error } {
     let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => fail Error.StoreUnavailable }
     if !exists { fail Error.StoreUnavailable }
@@ -1899,7 +1901,7 @@ priv fn ad_history(
     slice_id: str,
     cursor: Option<str>,
     limit: u64,
-) -> SliceAttempts needs { std.sys.Fs, std.sys.Clock } fails {
+) -> SliceAttempts needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails {
     sql.Error, Error,
 } {
     let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => fail Error.StoreUnavailable }
@@ -2099,7 +2101,7 @@ priv fn ad_detail(
     mission: str,
     slice_id: str,
     attempt_id: str,
-) -> AttemptDetail needs { std.sys.Fs, std.sys.Clock } fails {
+) -> AttemptDetail needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails {
     sql.Error, Error,
 } {
     let exists = try { std.sys.Fs.exists(path.clone())? } catch { _ => fail Error.StoreUnavailable }

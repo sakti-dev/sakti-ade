@@ -116,19 +116,19 @@ priv struct WrConflictReply {
     pub body: host_blood.missions.approval.ProposalConflict,
 }
 
-priv fn wr_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wr_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec_script(statement)?
     }
 }
 
-priv fn wr_exec_params(path: str, statement: str, args: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wr_exec_params(path: str, statement: str, args: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
     let _ = sql.exec(statement, args)?
     }
 }
 
-priv fn wr_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn wr_count(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     if !(std.sys.Fs.exists(path) ?? false) { fail sql.Error.NotFound }
     let value = provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.scalar_opt<i64>(statement, [])?
@@ -176,6 +176,7 @@ priv fn wr_git_text(where: str, args: [str]) -> str needs { std.sys.Process } {
 
 priv fn wr_fixture(path: str, repo: str) needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process,
+    std.sys.Random,
 } fails {
     sql.Error, std.sys.IoError, std.sys.Nonzero, host_blood.captain.StoreError,
 } {

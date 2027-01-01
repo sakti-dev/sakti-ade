@@ -73,26 +73,26 @@ priv fn ht_git_text(where: str, args: Vec<str>) -> str needs { std.sys.Process }
     text
 }
 
-priv fn ht_exec_params(path: str, statement: str, params: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ht_exec_params(path: str, statement: str, params: Vec<sql.Val>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let _ = sql.exec(statement, params)?
     }
 }
 
-priv fn ht_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ht_exec(path: str, statement: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         sql.exec_script(statement)?
     }
 }
 
-priv fn ht_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ht_int(path: str, statement: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<i64> = sql.scalar_opt<i64>(statement, [])?
         value ?? -1i64
     }
 }
 
-priv fn ht_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn ht_text(path: str, statement: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
     provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
         let value: Option<str> = sql.scalar_opt<str>(statement, [])?
         value
@@ -120,7 +120,7 @@ priv fn ht_seed_build(
     path: str,
     root: str,
     include_deliverables: bool,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { sql.Error, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { sql.Error, std.sys.IoError, std.sys.Nonzero, std.Malformed } {
     let repo = std.path.join(root.clone(), "repo")
     std.sys.Fs.make_dir_all(repo.clone())?
     assert ht_git(repo.clone(), ["init", "--quiet", "--initial-branch=main"])
@@ -261,7 +261,7 @@ priv fn ht_seed_build(
     )?
 }
 
-priv fn exec_multi(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn exec_multi(path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
@@ -270,7 +270,7 @@ priv fn exec_multi(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     } catch { _ => false }
 }
 
-priv fn exec_control(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn exec_control(path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
@@ -279,7 +279,7 @@ priv fn exec_control(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     } catch { _ => false }
 }
 
-priv fn exec_lifecycle(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn exec_lifecycle(path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.exec_script(LIFECYCLE_RESUME_SCHEMA)?
@@ -288,7 +288,7 @@ priv fn exec_lifecycle(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     } catch { _ => false }
 }
 
-priv fn exec_handoff(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn exec_handoff(path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     try {
         provide { sql.sqlite.Open(path, host_blood.db.db_open_options()) } {
             sql.exec_script(HANDOFF_SCHEMA)?
