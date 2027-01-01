@@ -266,7 +266,7 @@ pub fn begin_bash_output(path: str, root: str, owner: BashOutputOwner, command: 
                 if full {
                     Option.Some(evict_bash_output(tx, directory)?)
                 } else {
-                    fail BashOutputError.Conflict
+                    Option.None
                 }
             })?
         }

@@ -95,10 +95,10 @@ priv fn push_overlay_srcs(layers: [str], mut args: Vec<str>) {
     }
 }
 
-/// Append `--dir <mount_path>`, oldest-first `--overlay-src ...`, and either
-/// `--ro-overlay <mount_path>` or `--overlay <upper_dir> <work_dir> <mount_path>`
-/// onto an existing `bwrap` argument list (used to compose one single outer sandbox
-/// inside `host_blood`'s hardened `toolkits/bash/bash.blood`).
+/// Append `--dir <mount_path>` and either `--ro-bind <base> <mount_path>` (for a
+/// single read-only base, since `bwrap --ro-overlay` requires >= 2 `--overlay-src`
+/// entries) or oldest-first `--overlay-src ...` plus `--ro-overlay <mount_path>` /
+/// `--overlay <upper_dir> <work_dir> <mount_path>` onto an existing `bwrap` argument list.
 pub fn append_bwrap_overlay_args(
     config: RunnerConfig,
     layers: [str],
@@ -114,6 +114,12 @@ pub fn append_bwrap_overlay_args(
     }
     args.push("--dir")
     args.push(config.mount_path.clone())
+    if read_only && layers.len() == 1u64 {
+        args.push("--ro-bind")
+        args.push(layers[0].clone())
+        args.push(config.mount_path.clone())
+        return ()
+    }
     push_overlay_srcs(layers, mut args)
     if read_only {
         args.push("--ro-overlay")

@@ -320,7 +320,7 @@ priv layer MultiLayeredWorkerTools(
             }
         }
         match call.name {
-            "read" | "ls" | "edit" | "write" | "workspace.read_text" | "workspace.search_text" | "workspace.write_text" | "bash" | "workspace.undo" | "workspace_undo" => {
+            "read" | "ls" | "edit" | "write" | "apply_patch" | "workspace.read_text" | "workspace.search_text" | "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "bash" | "workspace.undo" | "workspace_undo" => {
                 host_blood.missions.workers.layered_worker_tool_with_scripts(store_root, scripts_db, claim, scope, call)
             },
             _ => provide { WorkerToolkitDispatcher } {
@@ -376,30 +376,35 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
             host_blood.projects.onboarding.Review.Git, host_blood.missions.workers.WorkerDraftRoot(data_dir),
             host_blood.projects.onboarding.Worktree.ForBuild(claim.build.build_id),
             host_blood.agents.providers.ManagedProviders(program, ["acp"], cwd.clone(), data_dir.clone(), cwd),
-            host_blood.missions.workers.WorkerAccess(claim.clone()), host_blood.toolkits.workspace.Files.Host,
+            host_blood.missions.workers.LayeredWorkerAccess(store_root.clone(), claim.clone()), host_blood.toolkits.workspace.Files.Host,
             WorkerToolkitAuthority(path, claim.clone(), .FullAccess),
             WorkerGitAccess, host_blood.toolkits.workspace.GitEvidence.Host,
             WorkerCodeDbAccess, host_blood.toolkits.codemode.CodeDbBackend.Pinned(data_dir),
             host_blood.toolkits.workspace.Scan.Host,
             host_blood.toolkits.workspace.RegisteredWorkspace.Sqlite(path),
             host_blood.toolkits.workspace.WorkspaceRead.Git,
-            host_blood.toolkits.scripts.ScriptDiscovery.Manifest,
             host_blood.skills.Registry.Sqlite(path), host_blood.skills.Delivery.Sqlite(path),
             host_blood.toolkits.workspace.ProjectNames.Host,
-            host_blood.missions.workers.Checkpoint.Host(path),
+            host_blood.missions.workers.LayeredCheckpoint(store_root.clone(), claim.clone()),
             MultiWorkerCancellation(path, claim.clone()),
         } {
             let outcome_result: i32 = provide {
                 host_blood.missions.workers.LayeredScriptWorkspace(store_root.clone(), claim.clone()),
+                host_blood.missions.workers.LayeredWorkspaceRead,
                 host_blood.toolkits.scripts.ScriptProcess.Layered(store_root.clone(), claim.attempt_id.clone(), true),
                 host_blood.toolkits.scripts.ScriptRuns.Sqlite(path),
-                MultiLayeredWorkerTools(store_root.clone(), path.clone(), claim.clone()),
-                WorkerExternalReads(path, data_dir),
-                WorkerCoordinationDispatcher(path, coordination.clone()),
-                WorkerOverflowRuntime(helper, path, data_dir, coordination.clone()),
-                WorkerCoordinationRuntime(path, coordination),
-                host_blood.agents.Granted,
             } {
+                provide {
+                    host_blood.toolkits.scripts.ScriptDiscovery.Manifest,
+                } {
+                    provide {
+                        MultiLayeredWorkerTools(store_root.clone(), path.clone(), claim.clone()),
+                        WorkerExternalReads(path, data_dir),
+                        WorkerCoordinationDispatcher(path, coordination.clone()),
+                        WorkerOverflowRuntime(helper, path, data_dir, store_root.clone(), claim.clone(), coordination.clone()),
+                        WorkerCoordinationRuntime(path, coordination),
+                        host_blood.agents.Granted,
+                    } {
                 let binding = host_blood.toolkits.codemode.ToolkitAuthority.binding(worker_toolkit_scope(claim.clone())) ?? return multi_finish_worker(claim, .Failed { code: "toolkit_unavailable" })
                 let skills = host_blood.skills.Delivery.prepare(binding) ?? return multi_finish_worker(claim, .Failed { code: "skill_store_unavailable" })
                 let grant = host_blood.toolkits.codemode.role_grant(binding, 30_000u64)
@@ -453,6 +458,8 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
                     multi_finish_worker(claim, .Failed { code: "script_cleanup_failed" })
                 } else {
                     multi_finish_worker(claim, outcome)
+                }
+                    }
                 }
             }
             return outcome_result

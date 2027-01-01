@@ -292,3 +292,39 @@ test "render_available_skills_block and real_skill_tool_reply serve codedb skill
         assert !traversal.ok
     }
 }
+
+test "merge_codemode_events drops outer sakti_codemode wrappers when inner tool calls are present" {
+    let base_trace = eval_trace.EvalTrace {
+        provider: "codex", model: "gpt-test",
+        events: [
+            .ToolCallEvent {
+                seq: 0u64, ts_ms: 1u64, span_id: "root", parent_span_id: .None, role: .Root,
+                tool_name: "sakti_codemode", call_id: "c1", source: .Codemode,
+                args_json: "{}", args_hash: "", status: .Ok, output_preview: "", duration_ms: 5u64,
+            },
+        ],
+        total_tool_calls: 1u64,
+    }
+    let observed_inner: Vec<eval_trace.TraceEvent> = [
+        .ToolCallEvent {
+            seq: 0u64, ts_ms: 2u64, span_id: "root", parent_span_id: .None, role: .Root,
+            tool_name: "read", call_id: "cm-0", source: .Codemode,
+            args_json: "{}", args_hash: "", status: .Ok, output_preview: "", duration_ms: 2u64,
+        },
+        .ToolCallEvent {
+            seq: 1u64, ts_ms: 3u64, span_id: "root", parent_span_id: .None, role: .Root,
+            tool_name: "codedb.symbol", call_id: "cm-1", source: .Codemode,
+            args_json: "{}", args_hash: "", status: .Ok, output_preview: "", duration_ms: 3u64,
+        },
+    ]
+    let with_inner = base_trace.clone()
+    host_blood.run_cli.merge_codemode_events(mut with_inner, observed_inner)
+    assert with_inner.total_tool_calls == 2u64
+    assert with_inner.events.len() == 2u64
+
+    // When no inner tool calls exist, preserve the outer sakti_codemode event.
+    let without_inner = base_trace
+    host_blood.run_cli.merge_codemode_events(mut without_inner, [])
+    assert without_inner.total_tool_calls == 1u64
+    assert without_inner.events.len() == 1u64
+}

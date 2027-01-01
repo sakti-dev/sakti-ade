@@ -1,0 +1,29 @@
+name: Blood Host checks
+
+"on":
+  pull_request:
+    paths:
+      - "apps/host-blood/src/skills/builtins/**"
+      - ".github/workflows/blood-host-check.yml"
+  push:
+    branches: [main, blood-rewrite]
+    paths:
+      - "apps/host-blood/src/skills/builtins/**"
+      - ".github/workflows/blood-host-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  builtins-sync:
+    name: Verify built-in skill markdown sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check builtin_generated.blood matches builtins/**/*.md
+        run: python3 apps/host-blood/src/skills/builtins/sync_builtins.py --check

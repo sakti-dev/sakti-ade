@@ -8,6 +8,30 @@ cases. Older entries below preserve the results of each wave.
 
 ## Current priority
 
+- **Built-in skills (`codedb`, `specify`) & Verify external parity (`69249f7f` + `external_scan` hardening):**
+  - `69249f7f` — moved embedded built-in skills (`codedb/SKILL.md`, `specify/SKILL.md`, `specify/references/orchestration-modes.md`) into `apps/host-blood/src/skills/builtins/` with `sync_builtins.py` (`--check`) generating `builtin_generated.blood` (no FFI `needs` propagation, standalone binary). Wired into `role_skill_tool`, `verify_skill_tool`, `read_skill_tool`, `render_tool_guidance`, and `sakti-run`. Extended Verify (`VerifyExternalCodeDbDispatcher`, `VerifyReviewEvidenceTools`) and `sakti-run` with external `read`/`ls` (absolute `path`) and RO `bash` (absolute `cwd`) alongside `codedb.*({ root })`, keeping `confirm_evidence()` un-satisfied for external calls.
+  - Hardened `external_scan.blood` after GLM's 40-call trace exposed `ls` allowing `/`, `/home`, `$HOME`, and `/tmp`: blocked broad top-level roots on external `ls` and `.env`/`.env.*` (keeping `.env.example`/`.sample`/`.template`/`.dist` readable) on external `read`, with assertions in `worker_external_scan_tests.blood`.
+  - **Verification:**
+    - `python3 apps/host-blood/src/skills/builtins/sync_builtins.py --check` → ok
+    - `blood check --all-errors` → `ok: check` (both repos); `worker_external_scan_tests` + `builtin_tests` → `5/5`; `builtin_tests` + `verify_reader_tests` + `run_cli_tests` + `prompt_context_tests` → `19/19`
+    - Rebuilt `sakti-run`, `libhost_blood.so`, `sakti-host-blood`, and `sakti-eval`; `./target/debug/sakti-iroh-spike apps/host-blood/target/libhost_blood.so` → `Iroh health and unknown-request checks passed`.
+    - Live evals (zero `SAKTI_SKILLS_DIR`, zero skill mocks):
+      - `codedb_skill_unprompted_load`: `codex` Luna **PASS `1.0`** (`17,188 in`, `10.4s`); `pi` GLM **PASS `1.0`** (`5,359 in`, `10.8s`), both loaded `codedb` on their own initiative.
+      - `verify_external_handoff`: `codex` Luna **2/2 (`1.0`, `1.0`)** (`26.8s`); `pi` GLM hardened `verify_catches_external_mismatch` **PASS `1.0`** (`5,559 in`, `13.7s`, `codedb_skill=true`, `ext_ws=true`).
+      - `specify_propose` (real embedded `specify` skill, zero mocks): `codex` Luna **3/3 (`1.0`, `1.0`, `1.0`)** (`192,095 in`, `79.0s`, 0 errs).
+  - **Resolved `plan_to_delivery.py` (`--toolkits` and `--agent-configuration`) + CI sync check:**
+    - Added `.github/workflows/blood-host-check.yml` running `python3 apps/host-blood/src/skills/builtins/sync_builtins.py --check`.
+    - Wired `WebReader.Helper` when `SAKTI_BLOOD_WEB_FETCH_HELPER` is set in `worker_web_fetch.blood` and `role_web_fetch_runtime.blood` (fixed DNS failure on `https://example.test/report`).
+    - Added `apps/host-blood/src/transport/host_tick_threads.c` (4 pthread loops invoking `sakti_iroh_plan_tick(0|2|2|3+5)` via `dlsym(RTLD_DEFAULT, "blood_thread_enter"/"blood_thread_leave")`) wired in `package.blood` and `main.blood` (fixed slices staying `queued` in standalone `sakti-host-blood`).
+    - Keyed `provision_worker_workspace`'s `repo_id` by `claim.build.base_commit[0..12]` and added `LayeredWorkspaceRead` (moved `ScriptDiscovery.Manifest` inside the `LayeredWorkspaceRead` `provide` block in `multi_runtime.blood`).
+    - Fixed `workspace_layer.append_bwrap_overlay_args` (`apps/workspace-layer/src/bwrap.blood`) to use `--ro-bind` for single-layer read-only mounts (`bwrap --ro-overlay` requires >= 2 `--overlay-src` entries), which caused `acceptance-slice` `workspace_read_text("RESULT.md")` to return `not_found`.
+    - Added `LayeredWorkerAccess` (read-only `FrozenBase` mount for `git.*`, `codedb.*`, and read-only bash pipe/replay), `LayeredCheckpoint` (`integration.seal_patch_ref` for `worker.complete`), `WorkerLayeredBashDispatcher` (`run_layered_bash` + `BashOutputStore` + `0400` `.bashlog` spool + read-only `pipe`/replay), `ProjectNames`-backed validation for `read`/`ls`/`write`/`edit`/`apply_patch`, and routed `workspace.edit_text`/`workspace.apply_patch`/`apply_patch` through `LayeredFiles`.
+    - Fixed regression in `bash_output.blood` (`begin_bash_output`, introduced in `b49b3d19`): `if full { Some(evict_bash_output(...)) } else { fail Conflict }` → `else { Option.None }`.
+    - Updated stale assertions in `plan_to_delivery.py` (`read_skill({})` built-in `codedb` entry, `script` namespace summary, `TOOLKIT.md == "updated\n"`, removed `PATCH-*.md`, and `ScriptProcess.Layered` `preview/*/u/SCRIPT-PROOF.md` isolation verified live with `toolkit-preview-proof-ok` + absent from merged `api/`).
+    - Fixed `sakti-run` `max_tool_calls` double-counting in `merge_codemode_events` (`run_cli/main.blood`): when `observed` contains inner Code Mode `.ToolCallEvent`s, drop outer `tool_name == "sakti_codemode"` wrapper `.ToolCallEvent`s and recompute `trace.total_tool_calls` (unit-tested in `run_cli_tests.blood`).
+    - Added `workspace_layer.ensure_preview_dirs` (`apps/workspace-layer/src/preview.blood`) and updated `sync_session_layered_scripts` (`runs.blood:775`) to preserve existing `preview/<session_id>/` files on mid-turn fallback cold restart, syncing `prev_head -> next_head` instead of wiping and re-syncing `.None -> next_head` (unit-tested in `preview_tests.blood`). Note: `retire_layered_attempt` (`run.blood:224`) still cleans up `preview/<attempt_id>/` once the attempt finishes.
+    - **Verification:** `bwrap_tests.blood` → `3/3`; `blood check . --all-errors` → `ok: check`; `sync_builtins.py --check` → `ok`; `plan_to_delivery.py --toolkits` → **passed**; `plan_to_delivery.py --agent-configuration` → **passed**.
+
 - **Tools, layered workspace, prompt context, and external CodeDB (`8c860bed`..`ee5975c8`):**
   - `8c860bed` — renamed `sloppy_edit` to canonical `edit`, removed `find`/`grep` tools, wired read-only `bwrap` `bash` and overlay tools.
   - `de879990` — unified pinned `bash` on `workspace_layer.FrozenBase` (`pinned_frozen_base_path`), removed `SAKTI_BLOOD_LAYERED_WORKSPACE` gate and dead non-layered fallbacks, cleaned stale e2e test references (`plan_to_delivery.py`, `restricted_worker_acp.py`).
@@ -20,7 +44,7 @@ cases. Older entries below preserve the results of each wave.
     - `blood check --all-errors` → `ok: check`
     - `codedb_tests` + `scan_tests` + `prompt_context_tests` → `21/21` passed; `run_cli_tests` (real `codedb` binary) → `6/6` passed; `layered_workspace_tests` → `5/5` passed; `codedb_access_tests` → `7/7` passed
     - Live `sakti-evals` `toolkit_codedb` (`36c546b`, real `codedb` + cached Vue 3 repo + 2 minimal fixtures): `codex` `gpt-6-luna` `low` **6/6** (`139,804 in / 1,282 out / 76,892 cached`, 46.8s, 0 schema/parse errs); `pi` `wireloop/glm-5.3-flash` **6/6** (`22,431 in / 5,960 out / 26,496 cached`, 59.8s, 0 schema/parse/codemode errs).
-  - **Note:** `sakti_eval_sdk` (`max_tool_calls` double-counting `sakti_codemode` wrappers) is pinned upstream in `sakti-ade@c9f71b4c`.
+  - **Note:** `sakti_eval_sdk` (`src/graders/trace.blood`) counts every `.ToolCallEvent` blindly; fixed at the `sakti-run` producer boundary above (`merge_codemode_events`).
 
 - **SQL migration Wave 5.** Migrated 121 remaining test files to
   `sql` and `sql.sqlite`, retired the two legacy connection helpers, and

@@ -53,6 +53,20 @@ pub fn create_preview_dirs(store_root: str, session_id: str) -> PreviewDirs need
     dirs
 }
 
+/// Ensure `u/` and `w/` exist for a session's preview overlay without wiping
+/// runtime state written by an earlier run (used on preview restarts so
+/// delta sync preserves untouched preview files and caches).
+pub fn ensure_preview_dirs(store_root: str, session_id: str) -> PreviewDirs needs { std.sys.Fs } fails { Error } {
+    let dirs = preview_dirs(store_root, session_id)
+    std.sys.Fs.make_dir_all(dirs.upper_dir.clone()) catch {
+        _ => fail .Io { detail: "make preview upper failed" },
+    }
+    std.sys.Fs.make_dir_all(dirs.work_dir.clone()) catch {
+        _ => fail .Io { detail: "make preview work failed" },
+    }
+    dirs
+}
+
 /// Remove a session's disposable preview directory tree if present (no-op otherwise).
 pub fn remove_preview_dirs(store_root: str, session_id: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
     let dirs = preview_dirs(store_root, session_id)

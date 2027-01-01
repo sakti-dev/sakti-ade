@@ -864,11 +864,35 @@ priv layer TraceCodeModeObserver(
     }
 }
 
-priv fn merge_codemode_events(
+pub fn merge_codemode_events(
     mut trace: eval_trace.EvalTrace,
     observed: Vec<eval_trace.TraceEvent>,
 ) {
+    let has_inner_tool = false
+    for ev in observed.view_of() {
+        let is_tool = match ev {
+            .ToolCallEvent { .. } => true,
+            _ => false,
+        }
+        if is_tool {
+            has_inner_tool = true
+            break
+        }
+    }
     let next_seq = trace.events.len()
+    if has_inner_tool {
+        let kept: Vec<eval_trace.TraceEvent> = []
+        for ev in trace.events.view_of() {
+            let is_outer_codemode = match ev {
+                .ToolCallEvent { tool_name, .. } => tool_name == host_blood.agents.CODEMODE_NAME,
+                _ => false,
+            }
+            if !is_outer_codemode {
+                kept.push(ev.clone())
+            }
+        }
+        trace.events = kept
+    }
     for ev in observed.view_of() {
         match ev.clone() {
             .CodeModeSearch { ts_ms, span_id, parent_span_id, role, query, returned_tools, .. } => {
@@ -899,7 +923,6 @@ priv fn merge_codemode_events(
                     output_preview: output_preview,
                     duration_ms: duration_ms,
                 })
-                trace.total_tool_calls += 1u64
                 next_seq += 1u64
             },
             .CodeModeExec { ts_ms, span_id, parent_span_id, role, script, ok, error_kind, error_line, console_preview, duration_ms, .. } => {
@@ -935,6 +958,17 @@ priv fn merge_codemode_events(
             _ => (),
         }
     }
+    let total_calls: u64 = 0u64
+    for ev in trace.events.view_of() {
+        let is_tool = match ev {
+            .ToolCallEvent { .. } => true,
+            _ => false,
+        }
+        if is_tool {
+            total_calls += 1u64
+        }
+    }
+    trace.total_tool_calls = total_calls
 }
 
 priv fn load_codemode_helper_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {

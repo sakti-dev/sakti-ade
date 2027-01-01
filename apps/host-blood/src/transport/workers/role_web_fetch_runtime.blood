@@ -130,6 +130,11 @@ pub layer RoleWebFetchDispatcher(
         if call.name != "web_fetch" {
             return host_blood.toolkits.codemode.ToolDispatcher.invoke(scope, call)
         }
+        if host_blood.toolkits.workspace.web_fetch_helper_from_env() is .Some(helper_bin) {
+            return provide { host_blood.toolkits.workspace.WebReader.Helper(helper_bin, scope.clone()) } {
+                invoke_role_web_fetch(kind, path, root, script_id, deadline, scope, call)
+            }
+        }
         provide { host_blood.toolkits.workspace.WebReader.Native(scope.clone(), false) } {
             invoke_role_web_fetch(kind, path, root, script_id, deadline, scope, call)
         }

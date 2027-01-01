@@ -56,7 +56,12 @@ pub fn provision_worker_workspace(
     if checkout.head_oid != claim.build.base_commit {
         fail .BaseUnavailable
     }
-    let repo_id = build_base_repo_id(claim.build.deliverable.project_id, claim.build.build_id)
+    let commit_tag = if claim.build.base_commit.len() >= 12u64 {
+        claim.build.base_commit[0u64..12u64].clone()
+    } else {
+        claim.build.base_commit.clone()
+    }
+    let repo_id = "${build_base_repo_id(claim.build.deliverable.project_id, claim.build.build_id)}-${commit_tag}"
     let base_id = "${repo_id}-g1"
     let base = workspace_layer.get_base(base_id.clone()) catch {
         _ => workspace_layer.create_base(
@@ -192,6 +197,107 @@ priv fn claim_undo_guard_active(
     view.slice.attempt_id == .Some(claim.attempt_id.clone())
 }
 
+/// Read-only `Access` resolver for layered Workers (backs `git.*`, `codedb.*`,
+/// and read-only bash pipe/replay against the session's clean `FrozenBase`
+/// instead of the legacy `worker-worktrees/<attempt_id>` directory).
+pub layer LayeredWorkerAccess(
+    store_root: str,
+    claim: host_blood.missions.work_slices.Claim,
+): host_blood.toolkits.workspace.Access needs {
+    host_blood.missions.work_slices.Slices,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    fn mount(scope: host_blood.contracts.RunScope, project_id: str) -> host_blood.toolkits.workspace.Mount fails { host_blood.toolkits.workspace.Error } {
+        if project_id != claim.build.deliverable.project_id { fail .UnknownProject }
+        if scope.mission_id != claim.build.mission_id || scope.attempt_id != claim.attempt_id {
+            fail .StaleAttempt
+        }
+        let view = host_blood.missions.work_slices.Slices.view(claim.build.build_id, 0u64, 1u64) ?? fail .Unavailable
+        let .Some(view) = view else { fail .StaleAttempt }
+        if view.slice.state != .Running || view.slice.attempt_id != .Some(claim.attempt_id.clone()) {
+            fail .StaleAttempt
+        }
+        let runtime = host_blood.projects.layer_runtime_for_root(store_root.clone())
+        let base_path: Option<str> = try {
+            provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
+                let session = workspace_layer.get_session(scope.attempt_id.clone())?
+                let base = workspace_layer.get_base(session.base_id)?
+                base.base_path
+            }
+        }
+        let .Some(root) = base_path else { fail .Unavailable }
+        host_blood.toolkits.workspace.Mount {
+            project_id: project_id.clone(),
+            worktree_root: root,
+            can_write: false,
+        }
+    }
+}
+
+/// Durable `Checkpoint` implementation for layered Workers: captures the
+/// session's overlay `ResultDiff` and seals it as a deterministic Git witness
+/// commit on `refs/heads/sakti/w/<mission_id>/<attempt_id>` without needing
+/// `worker-worktrees/<attempt_id>`.
+pub layer LayeredCheckpoint(
+    store_root: str,
+    claim: host_blood.missions.work_slices.Claim,
+): host_blood.missions.workers.Checkpoint needs {
+    host_blood.missions.work_slices.Slices,
+    host_blood.projects.Store,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    fn seal(run: CoordinationRun, _ts_ms: u64) -> str fails { CheckpointError } {
+        if run.mission_id != claim.build.mission_id
+            || run.build_id != claim.build.build_id
+            || run.slice_id != claim.slice.slice_id
+            || run.attempt_id != claim.attempt_id
+            || run.generation != claim.generation {
+            fail .StaleAttempt
+        }
+        let auth = worker_undo_authorization(claim.clone(), true) catch { _ => fail .StaleAttempt }
+        if !claim_undo_guard_active(claim.clone(), auth) {
+            fail .StaleAttempt
+        }
+        let runtime = host_blood.projects.layer_runtime_for_root(store_root.clone())
+        let captured: Option<workspace_layer.ResultDiff> = try {
+            provide {
+                sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()),
+                workspace_layer.BwrapRunner(workspace_layer.RunnerConfig {}),
+            } {
+                workspace_layer.enable_foreign_keys()?
+                capture_worker_result_diff(claim.clone())?
+            }
+        }
+        let .Some(diff) = captured else { fail .Failed }
+        let snapshot = host_blood.projects.Store.list() catch { _ => fail .Failed }
+        let project_root: Option<str> = .None
+        for project in snapshot.projects {
+            if project.project_id == claim.slice.project_id {
+                project_root = .Some(project.root_path.clone())
+                break
+            }
+        }
+        let .Some(root) = project_root else { fail .Failed }
+        let reference = "refs/heads/sakti/w/${run.mission_id}/${run.attempt_id}"
+        let marker = "sakti-worker-checkpoint:${run.attempt_id}"
+        let sealed = host_blood.missions.integration.seal_patch_ref(
+            root,
+            claim.build.base_commit.clone(),
+            diff.patch,
+            reference,
+            marker,
+            claim.build.clone(),
+            claim.attempt_id.clone(),
+        )
+        let .Some(commit) = sealed else { fail .Failed }
+        commit
+    }
+}
+
 /// Durable `UndoGuard` backed by the Host's `Slices` view.
 pub layer ClaimUndoGuard(claim: host_blood.missions.work_slices.Claim): host_blood.toolkits.undo.UndoGuard needs {
     host_blood.missions.work_slices.Slices,
@@ -201,6 +307,42 @@ pub layer ClaimUndoGuard(claim: host_blood.missions.work_slices.Claim): host_blo
     }
 
     fn on_workspace_rewound(_auth: host_blood.toolkits.undo.UndoAuthorization, _new_head: Option<str>) -> () {}
+}
+
+/// `WorkspaceRead` for a `FrozenBase` directory (whose sanitized standalone `.git`
+/// is unrelated to the Project checkout's `common_dir`), so `ScriptDiscovery.Manifest`
+/// can read `package.json` and top-level lockfiles.
+pub layer LayeredWorkspaceRead: host_blood.toolkits.workspace.WorkspaceRead needs {
+    std.sys.Fs,
+} {
+    fn files(tree: host_blood.toolkits.workspace.ViewRoot) -> host_blood.toolkits.workspace.FileListing fails {
+        host_blood.toolkits.workspace.ViewError,
+    } {
+        let entries = std.sys.Fs.list(tree.root.clone()) catch { _ => fail .WorktreeNotReady }
+        let paths: Vec<str> = []
+        for entry in entries.view_of() {
+            paths.push(entry.name.clone())
+        }
+        host_blood.toolkits.workspace.FileListing { paths: paths, incomplete: false }
+    }
+
+    fn preview(
+        tree: host_blood.toolkits.workspace.ViewRoot,
+        path: str,
+    ) -> host_blood.toolkits.workspace.FilePreview fails {
+        host_blood.toolkits.workspace.ViewError,
+    } {
+        if !safe_layered_rel_path(path.clone()) { fail .InvalidRequest }
+        let full = std.path.join(tree.root.clone(), path)
+        let text = std.sys.Fs.read_text(full) catch { _ => fail .FileUnreadable }
+        host_blood.toolkits.workspace.FilePreview { source: text }
+    }
+
+    fn changes(_tree: host_blood.toolkits.workspace.ViewRoot) -> host_blood.toolkits.workspace.GitChanges fails {
+        host_blood.toolkits.workspace.ViewError,
+    } {
+        fail .WorktreeNotReady
+    }
 }
 
 /// Script workspace resolver for layered Workers: exposes the session's
@@ -277,6 +419,7 @@ pub fn layered_worker_tool_with_scripts(
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     host_blood.missions.work_slices.Slices,
     host_blood.toolkits.scripts.ScriptBridge,
+    host_blood.toolkits.workspace.ProjectNames,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
@@ -285,7 +428,7 @@ pub fn layered_worker_tool_with_scripts(
     workspace_layer.XattrBridge,
 } {
     let mutating = match call.name {
-        "edit" | "write" | "workspace.write_text" | "bash" | "workspace.undo" | "workspace_undo" => true,
+        "edit" | "write" | "apply_patch" | "workspace.write_text" | "workspace.edit_text" | "workspace.apply_patch" | "bash" | "workspace.undo" | "workspace_undo" => true,
         _ => false,
     }
     let prev_head: Option<str> = if mutating {
@@ -293,7 +436,7 @@ pub fn layered_worker_tool_with_scripts(
     } else {
         .None
     }
-    let reply = layered_worker_tool(store_root.clone(), claim.clone(), scope.clone(), call)
+    let reply = layered_worker_tool_inner(store_root.clone(), claim.clone(), scope.clone(), call)
     if mutating && reply.ok {
         let next_head = read_session_head(store_root.clone(), claim.attempt_id.clone())
         if prev_head != next_head {
@@ -485,15 +628,17 @@ priv fn layered_slice_read(path: str, content: str, offset: Option<u64>, limit: 
     }
 }
 
-priv fn layered_project_allowed(project_id: str, selector: Option<str>) -> bool {
-    match selector {
-        .None => true,
-        .Some(v) => v == project_id,
+priv fn layered_project_allowed(project_id: str, selector: Option<str>) -> bool needs {
+    host_blood.toolkits.workspace.ProjectNames,
+} {
+    match try host_blood.toolkits.workspace.validate_workspace_project(project_id, selector) {
+        .Ok(()) => true,
+        .Err(_) => false,
     }
 }
 
 /// Self-contained `ToolDispatcher` for layered Workers: routes
-/// `read`, `ls`, `edit`, `write`, `workspace.{read_text,search_text,write_text}`,
+/// `read`, `ls`, `edit`, `write`, `apply_patch`, `workspace.{read_text,search_text,write_text,edit_text,apply_patch}`,
 /// `bash`, and `workspace.undo` / `workspace_undo` through the session's overlayfs DAG.
 pub layer LayeredWorkerTools(
     store_root: str,
@@ -521,6 +666,25 @@ pub fn layered_worker_tool(
     call: host_blood.toolkits.codemode.ToolCall,
 ) -> host_blood.toolkits.codemode.ToolReply needs {
     host_blood.missions.work_slices.Slices,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    workspace_layer.XattrBridge,
+} {
+    provide { host_blood.toolkits.workspace.ProjectNames.Omitted } {
+        layered_worker_tool_inner(store_root, claim, scope, call)
+    }
+}
+
+priv fn layered_worker_tool_inner(
+    store_root: str,
+    claim: host_blood.missions.work_slices.Claim,
+    scope: host_blood.contracts.RunScope,
+    call: host_blood.toolkits.codemode.ToolCall,
+) -> host_blood.toolkits.codemode.ToolReply needs {
+    host_blood.missions.work_slices.Slices,
+    host_blood.toolkits.workspace.ProjectNames,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
@@ -613,9 +777,26 @@ pub fn layered_worker_tool(
             provide {
                 LayeredAccess(pid.clone()),
                 LayeredFiles(store_root.clone(), runtime.db_path, pid.clone(), auth.session_id, scope.attempt_id.clone(), call.call_id, now_s, cfg),
-                host_blood.toolkits.workspace.ProjectNames.Omitted,
             } {
                 host_blood.toolkits.workspace.workspace_sloppy_edit_with_project_names(scope, pid, call.args_json)
+            }
+        },
+        "apply_patch" => {
+            let pid = claim.build.deliverable.project_id.clone()
+            provide {
+                LayeredAccess(pid.clone()),
+                LayeredFiles(store_root.clone(), runtime.db_path, pid.clone(), auth.session_id, scope.attempt_id.clone(), call.call_id, now_s, cfg),
+            } {
+                host_blood.toolkits.workspace.workspace_canonical_patch_with_project_names(scope, pid, call.args_json)
+            }
+        },
+        "workspace.edit_text" | "workspace.apply_patch" => {
+            let pid = claim.build.deliverable.project_id.clone()
+            provide {
+                LayeredAccess(pid.clone()),
+                LayeredFiles(store_root.clone(), runtime.db_path, pid, auth.session_id, scope.attempt_id.clone(), call.call_id, now_s, cfg),
+            } {
+                host_blood.toolkits.workspace.structured_tool(scope, call)
             }
         },
         "write" => {

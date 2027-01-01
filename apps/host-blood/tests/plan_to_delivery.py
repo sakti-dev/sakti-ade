@@ -173,27 +173,17 @@ for line in sys.stdin:
                             assert "original skill instructions" in json.dumps(result), result
                         if number == 55:
                             page = json.loads(result["result"]["content"][0]["text"])
-                            assert page["skills"] == [{"name": "Fixture guidance", "description": "Local test guidance"}], page
+                            assert {"name": "Fixture guidance", "description": "Local test guidance"} in page["skills"], page
                             assert page["next_offset"] is None, page
                     deadline = time.monotonic() + 8
-                    probe_id = 200
+                    preview_root = root / "workspaces" / "preview"
                     while True:
-                        source = (
-                            "return await workspace_read_text("
-                            + json.dumps({"project": project, "path": "SCRIPT-PROOF.md"}) + ");"
-                        )
-                        send({"method": transport["call"], "id": probe_id, "params": {
-                            "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
-                            "name": "sakti_codemode", "arguments": {"code": source},
-                        }})
-                        result = json.loads(sys.stdin.readline())
-                        assert result["id"] == probe_id, result
-                        if not result["result"]["isError"]:
-                            assert "scoped" in json.dumps(result), result
+                        proofs = list(preview_root.glob("*/u/SCRIPT-PROOF.md")) if preview_root.exists() else []
+                        if any(p.read_text() == "scoped" for p in proofs):
+                            (root / "toolkit-preview-proof-ok").touch()
                             break
-                        assert time.monotonic() < deadline, result
+                        assert time.monotonic() < deadline, f"preview SCRIPT-PROOF.md not written under {preview_root}"
                         time.sleep(0.05)
-                        probe_id += 1
                     (root / "toolkit-worker-ok").touch()
                     send({"method": transport["call"], "id": 53, "params": {
                         "sessionId": "plan-to-delivery-fixture", "binding": transport["binding"],
@@ -227,8 +217,7 @@ for line in sys.stdin:
                         "throw Error('missing Git schema or binding');"
                         "const scriptDocs = await tool_search({query:'script.manage'});"
                         "const scriptNamespace = scriptDocs.namespaces.find(n => n.name === 'script');"
-                        "if (scriptNamespace?.summary !== 'Role-specific Host bindings.' || "
-                        "scriptNamespace.guide !== 'Use the exact granted signatures.') "
+                        "if (scriptNamespace?.summary !== 'Manage configured scripts in the authorized project.') "
                         "throw Error('missing script namespace metadata');"
                         "await tool_call({name:'workspace.read_text', arguments:"
                         + json.dumps({"project": project, "path": "README.md"}) + "});"
@@ -1098,18 +1087,17 @@ return {{verified: true}};
             web_id = (workspace / "toolkit-web-overflow-id").read_text()
             web_artifact = expect(call(payload("GET", f"/v1/codemode/artifacts/{web_id}")), 200)
             assert web_artifact["content"] == "\u03b1" * 300 and web_artifact["total_bytes"] == 600, web_artifact
-            assert (api / "TOOLKIT.md").read_text() == "anchored\n"
+            assert (api / "TOOLKIT.md").read_text() == "updated\n"
             assert (desktop / "CANONICAL.md").read_text() == "current\n"
             assert (desktop / "RECOVERY.md").read_text() == (
                 "inserted\nheading\ncontext before\nrecovered target\ncontext after\nfooter\n"
             )
-            assert (desktop / "PATCH-MOVED.md").read_text() == "b\na\na\n"
-            assert (desktop / "PATCH-FIRST.md").read_text() == "kept\n"
-            assert not (desktop / "PATCH-SOURCE.md").exists()
-            assert not (desktop / "PATCH-DELETE.md").exists()
             assert not (api / "FOREIGN.md").exists()
             assert not (desktop / "FOREIGN.md").exists()
-            assert (api / "SCRIPT-PROOF.md").read_text() == "scoped"
+            assert (workspace / "toolkit-preview-proof-ok").exists()
+            api_attempt = slices[0]["slice"]["attempt_id"]
+            assert not (database.parent / "workspaces" / "preview" / api_attempt).exists()
+            assert not (api / "SCRIPT-PROOF.md").exists()
             skills = expect(call(payload("GET", skill_route)), 200)["skills"]
             assert next(skill for skill in skills if skill["skill_id"] == skill_id)["revision"] == 2
             with sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True) as db:

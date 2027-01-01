@@ -195,6 +195,17 @@ pub fn external_scan_call(scope: ExternalScanScope, call: host_blood.toolkits.co
     provide { ScanSource.External } { external_scan_invoke(scope, call)? }
 }
 
+priv fn external_ls_top_level_blocked(scope: ExternalScanScope, path: str) -> bool {
+    if external_top_level_refused(path.clone(), "") { return true }
+    for protected in scope.protected_paths.view_of() {
+        if protected.ends_with("/.ssh") {
+            let home = protected[0u64..(protected.len() - 5u64)]
+            if !home.is_empty() && path == home { return true }
+        }
+    }
+    false
+}
+
 priv fn external_scan_invoke(scope: ExternalScanScope, call: host_blood.toolkits.codemode.ToolCall)
     -> Option<str> needs { ScanSource, std.sys.Fs } fails { Error } {
     match call.name {
@@ -205,12 +216,14 @@ priv fn external_scan_invoke(scope: ExternalScanScope, call: host_blood.toolkits
                 fail .InvalidPath
             }
             let target = external_scan_target(scope, args.path, args.project)?
+            if scan_is_secret_env_file(target.path.clone()) { fail .Forbidden }
             .Some(std.json.encode(scan_read_at(target, args.path, args.offset, args.limit)?))
         },
         "ls" => {
             let args = std.json.decode<ScanListRequest>(call.args_json) ?? return .None
             if !std.path.is_abs(args.path) { return .None }
-            let target = external_scan_target(scope, args.path, args.project)?
+            let target = external_scan_target(scope.clone(), args.path, args.project)?
+            if external_ls_top_level_blocked(scope.clone(), target.path.clone()) { fail .Forbidden }
             .Some(std.json.encode(scan_ls_at(target, args.limit, .Some(scope.clone()))?))
         },
         _ => .None,

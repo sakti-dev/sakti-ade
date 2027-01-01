@@ -26,6 +26,12 @@ test "bwrap arg builders enforce path rules, reverse overlay order, and stack li
     assert rw.contains("/ov/s1/0/u")
     assert rw.contains("/ov/s1/0/w")
 
+    // Single-layer read-only mounts use --ro-bind because bwrap --ro-overlay requires >= 2 srcs.
+    let single_ro = bwrap_ro_args(cfg, ["/bases/r1/g1"], "cat RESULT.md")?
+    assert !(single_ro.contains("--ro-overlay"))
+    assert single_ro.contains("--ro-bind")
+    assert single_ro.contains("/bases/r1/g1")
+
     let bad_colon = try bwrap_ro_args(cfg, ["/bad:path"], "ls")
     assert bad_colon is .Err(_)
 

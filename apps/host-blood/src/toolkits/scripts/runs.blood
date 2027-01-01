@@ -774,9 +774,12 @@ pub fn sync_session_layered_scripts(
     }
     let refreshed: Option<workspace_layer.PreviewDirs> = try {
         provide { sql.sqlite.Open(runtime.db_path, host_blood.db.db_open_options()) } {
-            let dirs = workspace_layer.create_preview_dirs(store_root, session_id)?
-            if next_head is .Some(_) {
-                let _ = workspace_layer.sync_preview_dual_overlay(cfg, dirs.clone(), base_path.clone(), .None, next_head)?
+            let preview_root = workspace_layer.preview_dirs(store_root.clone(), session_id.clone())
+            let existed = std.sys.Fs.exists(preview_root.upper_dir.clone()) catch { _ => false }
+            let dirs = workspace_layer.ensure_preview_dirs(store_root, session_id)?
+            let sync_from: Option<str> = if existed { prev_head } else { .None }
+            if next_head is .Some(_) || sync_from is .Some(_) {
+                let _ = workspace_layer.sync_preview_dual_overlay(cfg, dirs.clone(), base_path.clone(), sync_from, next_head)?
             }
             dirs
         }

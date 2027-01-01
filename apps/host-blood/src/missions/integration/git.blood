@@ -246,6 +246,48 @@ priv fn ref_tip(git: GitTool, where: str, reference: str) -> Option<Option<str>>
     .Some(.Some(oid))
 }
 
+/// Materialize a unified `patch` over `base` inside `root`'s object store and
+/// publish `reference` via compare-and-set. Returns the sealed commit OID (or
+/// `base` when `patch` is empty). Reused by layered Worker `worker.complete`.
+pub fn seal_patch_ref(
+    root: str,
+    base: str,
+    patch: str,
+    reference: str,
+    marker: str,
+    build: host_blood.missions.build.Authorization,
+    attempt_id: str,
+) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if patch.is_empty() {
+        return .Some(base.clone())
+    }
+    let .Some(git) = git_tool() else { return .None }
+    let .Some(_) = commit_base(git, root.clone(), base.clone()) else { return .None }
+    let tree = match apply_patch(git, root.clone(), base.clone(), patch.clone()) {
+        .Tree(t) => t,
+        _ => return .None,
+    }
+    let job = Job {
+        build: build.clone(),
+        attempt_id: attempt_id.clone(),
+        diff: host_blood.missions.work_slices.ResultDiff { paths: [], patch: patch.clone() },
+    }
+    let .Some(commit) = make_commit(git, root.clone(), tree, base, job) else { return .None }
+    let .Some(existing) = ref_tip(git, root.clone(), reference.clone()) else { return .None }
+    match existing {
+        .Some(tip) => if tip == commit { return .Some(tip) } else { return .None },
+        .None => (),
+    }
+    if !update_ref(git, root.clone(), reference.clone(), commit.clone(), .None, marker) {
+        let .Some(after) = ref_tip(git, root, reference) else { return .None }
+        match after {
+            .Some(tip) => if tip == commit { return .Some(tip) } else { return .None },
+            .None => return .None,
+        }
+    }
+    .Some(commit)
+}
+
 /// Move `reference` to `commit` only when it still names `expected`, or is absent when `expected`
 /// is nothing. The empty old value is Git's "must not exist" compare-and-set.
 priv fn update_ref(git: GitTool, where: str, reference: str, commit: str, expected: Option<str>, marker: str) -> bool needs { std.sys.Process, std.sys.Clock } {

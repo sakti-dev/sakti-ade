@@ -244,13 +244,29 @@ test "Build Worker external bash mounts reference directories read-only and bloc
                 assert ro_write.ok && !ro_write.result_json.contains("\"exit_code\":0")
                 assert !(std.sys.Fs.exists(std.path.join(ref_dir, "nope.txt"))?)
 
-                // Protected and broad top-level roots are all refused.
+                // Protected and broad top-level roots are all refused (for both bash and ls).
                 for blocked in ["/", "/tmp", home.clone(), credentials, data.clone(), repo.clone()] {
                     let denied = host_blood.toolkits.codemode.ToolDispatcher.invoke(
-                        scope, external_worker_bash("ls", blocked),
+                        scope, external_worker_bash("ls", blocked.clone()),
                     )
                     assert !denied.ok
+                    let denied_ls = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                        scope, host_blood.toolkits.codemode.ToolCall {
+                            call_id: 99u64, name: "ls",
+                            args_json: "{\"path\":${std.json.encode(blocked)}}",
+                        },
+                    )
+                    assert !denied_ls.ok
                 }
+                // External read refuses secret .env files.
+                std.sys.write_text(std.path.join(ref_dir.clone(), ".env"), "SECRET=nope\n")?
+                let denied_env = host_blood.toolkits.codemode.ToolDispatcher.invoke(
+                    scope, host_blood.toolkits.codemode.ToolCall {
+                        call_id: 100u64, name: "read",
+                        args_json: "{\"path\":${std.json.encode(std.path.join(ref_dir.clone(), ".env"))}}",
+                    },
+                )
+                assert !denied_env.ok
                 // Relative cwd falls through to the worktree dispatcher.
                 let rel = host_blood.toolkits.codemode.ToolDispatcher.invoke(
                     scope, external_worker_bash("ls", "src"),

@@ -43,12 +43,17 @@ priv fn resolve_mig_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     .None
 }
 
+extern service HostTickBridge {
+    fn start() -> i32 = "sakti_host_ticks_start"
+    fn stop() -> () = "sakti_host_ticks_stop"
+}
+
 priv fn run_host(args: [str]) -> u8 needs {
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
     std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup,
     std.os.Libc,
     host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge, IrohFfiBridge,
-    WorkerRecoveryStop, workspace_layer.XattrBridge,
+    WorkerRecoveryStop, workspace_layer.XattrBridge, HostTickBridge,
 } {
     if parse_flag_value(args, "--peer-id") is .Some(peer_dir) {
         match iroh_ffi_peer_id(peer_dir) {
@@ -90,7 +95,7 @@ priv fn serve_host(args: [str], data_dir_opt: Option<str>) -> u8 needs {
     std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup,
     std.os.Libc,
     host_blood.toolkits.scripts.ScriptBridge, CatalogCacheBridge, IrohFfiBridge,
-    WorkerRecoveryStop, workspace_layer.XattrBridge,
+    WorkerRecoveryStop, workspace_layer.XattrBridge, HostTickBridge,
 } {
 
     if std.sys.Env.var("SAKTI_BLOOD_PLAN_DB").is_some() {
@@ -140,7 +145,16 @@ priv fn serve_host(args: [str], data_dir_opt: Option<str>) -> u8 needs {
         let req_buf: Vec<u8> = Vec.filled(65536u64, 0u8)
         let poll_out: Vec<u8> = Vec.filled(65536u64, 0u8)
         let has_plan_db = std.sys.Env.var("SAKTI_BLOOD_PLAN_DB").is_some()
-
+        if has_plan_db {
+            if HostTickBridge.start() != 0i32 {
+                return cli_exit_err("failed to start background tick threads")
+            }
+        }
+        defer {
+            if has_plan_db {
+                HostTickBridge.stop()
+            }
+        }
         loop {
             let n = IrohFfiBridge.next_event(
                 handle,
@@ -171,8 +185,6 @@ priv fn serve_host(args: [str], data_dir_opt: Option<str>) -> u8 needs {
                     let out_len = (0i32 - rc).to_u64()
                     let _ = IrohFfiBridge.reply_poll(handle, id_buf[0], -1i32, state[0], state[1], poll_out[0u64..out_len])
                 }
-            } else if has_plan_db {
-                let _ = run_plan_tick(0u8)
             }
         }
     }
@@ -189,6 +201,7 @@ pub fn main() -> u8 {
         IrohFfiBridge,
         WorkerRecoveryStop,
         workspace_layer.XattrBridge,
+        HostTickBridge,
     } {
         if std.sys.Env.var("SAKTI_BLOOD_PLAN_DB").is_some() {
             if recover_scripts() != 0 {

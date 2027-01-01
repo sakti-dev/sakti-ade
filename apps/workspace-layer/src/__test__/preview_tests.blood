@@ -104,6 +104,13 @@ test "preview delta sync handles edits, deletes, undo rewinds, opaque dirs, and 
             remove_preview_dirs(store.clone(), "s1_inline")?
         }
 
+        // ensure_preview_dirs preserves existing runtime files in u/ across restarts.
+        let kept_proof = std.path.join(dirs.upper_dir.clone(), "SCRIPT-PROOF.md")
+        std.sys.write_text(kept_proof.clone(), "scoped")?
+        let ensured = ensure_preview_dirs(store.clone(), "s1")?
+        assert ensured.upper_dir == dirs.upper_dir
+        assert (std.sys.Fs.read_text(kept_proof)?) == "scoped"
+
         // Cleanup removes preview tree completely.
         remove_preview_dirs(store, "s1")?
         assert !(std.sys.Fs.exists(dirs.root)?)
