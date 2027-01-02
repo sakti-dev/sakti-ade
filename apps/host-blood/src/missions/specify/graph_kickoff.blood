@@ -108,8 +108,19 @@ priv fn graph_kickoff_status(
             let mode = lc_text(plans, 0u64, 0u64) ?? fail sql.Error.Usage
             let payload = lc_text(plans, 0u64, 1u64) ?? fail sql.Error.Usage
             let submission = std.json.decode<OrchestrationSubmission>(payload) ?? fail sql.Error.Usage
-            let steps = lc_mode_steps(submission.modes, mode)
-            selection = "{\"mode\":${std.json.encode(mode)},\"steps\":${std.json.encode(steps)}}"
+            let steps = lc_mode_steps(submission.modes, mode.clone())
+            let handoff_step_ids: Vec<str> = []
+            if mode == "seq" {
+                handoff_step_ids.push("builder")
+            } else {
+                for step in steps.view_of() {
+                    match step {
+                        .WorkSlice { id, .. } => handoff_step_ids.push(id.clone()),
+                        _ => (),
+                    }
+                }
+            }
+            selection = "{\"mode\":${std.json.encode(mode)},\"handoff_step_ids\":${std.json.encode(handoff_step_ids)},\"steps\":${std.json.encode(steps)}}"
         }
     }
     let checked = std.json.decode<std.json.Value>(spec) ?? fail sql.Error.Usage

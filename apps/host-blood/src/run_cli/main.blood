@@ -394,9 +394,13 @@ priv layer SandboxAccess(project_id: str, root_dir: str): host_blood.toolkits.wo
 }
 
 /// Dispatches an external read-only `read`/`ls` (absolute `path`) or RO
-/// `bash` (absolute `cwd`) call for `sakti-run`, matching Worker and Verify.
-priv fn sandbox_external_tool_reply(
+/// `bash` (absolute `cwd`) call for `sakti-run`, confined to `allowed_root`
+/// (the active fixture/sandbox root when mounted) plus skill directories so
+/// eval runs cannot read harness fixtures or databases outside the workspace.
+pub fn sandbox_external_tool_reply(
     data_root: str,
+    allowed_root: Option<str>,
+    skills_root_base: str,
     scope: host_blood.contracts.RunScope,
     call: host_blood.toolkits.codemode.ToolCall,
 ) -> Option<host_blood.toolkits.codemode.ToolReply> needs {
@@ -409,21 +413,48 @@ priv fn sandbox_external_tool_reply(
         ok: false, result_json: "{\"code\":\"forbidden\"}",
     })
     let resolved_data = std.path.resolve(data_root) ?? data_root
-    let external = host_blood.toolkits.workspace.external_workspace_scope(home.clone(), resolved_data, []) ?? {
-        return .Some(host_blood.toolkits.codemode.ToolReply {
-            ok: false, result_json: "{\"code\":\"forbidden\"}",
-        })
+    let roots: Vec<str> = []
+    let protected: Vec<str> = host_blood.toolkits.workspace.EXTERNAL_SYSTEM_PATHS.clone()
+    let data_is_allowed_root = false
+    if allowed_root is .Some(ar) {
+        let resolved_ar = std.path.resolve(ar.clone()) ?? ar
+        roots.push(resolved_ar.clone())
+        if resolved_ar == resolved_data {
+            data_is_allowed_root = true
+        }
+    }
+    if !data_is_allowed_root {
+        protected.push(resolved_data.clone())
+    }
+    for path in host_blood.toolkits.workspace.EXTERNAL_PRIVATE_PATHS.view_of() {
+        protected.push(std.path.join(home.clone(), path.clone()))
+    }
+    let allowed: Vec<str> = []
+    let data_skills = std.path.join(resolved_data, "skills")
+    if !allowed.contains(data_skills.clone()) {
+        allowed.push(data_skills)
+    }
+    if skills_dir_for_eval(skills_root_base) is .Some(sd) {
+        let resolved_sd = std.path.resolve(sd.clone()) ?? sd
+        if !allowed.contains(resolved_sd.clone()) {
+            allowed.push(resolved_sd)
+        }
     }
     if host_blood.skills.builtin_skills_root_from_env() is .Some(sr) {
-        if !external.allowed_paths.contains(sr.clone()) {
-            external.allowed_paths.push(sr)
+        if !allowed.contains(sr.clone()) {
+            allowed.push(sr)
         }
     }
     for lroot in host_blood.skills.local_skill_roots().view_of() {
         let lskills = std.path.join(lroot.clone(), "skills")
-        if !external.allowed_paths.contains(lskills.clone()) {
-            external.allowed_paths.push(lskills)
+        if !allowed.contains(lskills.clone()) {
+            allowed.push(lskills)
         }
+    }
+    let external = host_blood.toolkits.workspace.ExternalScanScope {
+        roots: roots,
+        protected_paths: protected,
+        allowed_paths: allowed,
     }
     if call.name == "bash" {
         let .Some(raw_cwd) = host_blood.toolkits.workspace.readonly_bash_cwd(call.args_json.clone()) else {
@@ -798,7 +829,11 @@ priv layer StaticMockDispatcher(
                 },
             }
         } else if host_blood.external_workspace_operand(repaired_call.clone()) {
-            match sandbox_external_tool_reply(data_for_ext, scope.clone(), repaired_call.clone()) {
+            let ext_root: Option<str> = match sandbox_dir.clone() {
+                .Some(sdir) => .Some(sdir),
+                .None => if live_reads { .Some(root_dir.clone()) } else { .None },
+            }
+            match sandbox_external_tool_reply(data_for_ext, ext_root, root_dir.clone(), scope.clone(), repaired_call.clone()) {
                 .Some(r) => r,
                 .None => std.sync.Shared.with_mutex(mock_counts) { mut counts =>
                     resolve_tool_mock_with_counts(mocks.clone(), mut counts, repaired_call.name, repaired_call.args_json)

@@ -450,3 +450,74 @@ test "real_skill_tool_reply_for_role resolves user_roots skills and validate_lau
         assert mode_err.verdict == "fail" && mode_err.reason.contains("handoffs_empty")
     }
 }
+
+test "sandbox_external_tool_reply confines absolute reads to allowed_root and skill dirs" {
+    provide { std.sys.Host, std.os.Libc } {
+        let fixture_dir = std.r#test.TempDir.with_prefix("sakti-ext-fixture-")?
+        defer { std.r#test.TempDir.close(move fixture_dir) ?? () }
+        let outside_dir = std.r#test.TempDir.with_prefix("sakti-ext-outside-")?
+        defer { std.r#test.TempDir.close(move outside_dir) ?? () }
+        let froot = std.path.resolve(fixture_dir.path())?
+        let oroot = std.path.resolve(outside_dir.path())?
+        let allowed_file = std.path.join(froot.clone(), "src.ts")
+        let outside_file = std.path.join(oroot.clone(), "secret-fixture.json")
+        let skill_dir = std.path.join(froot.clone(), ".agents/skills/demo")
+        std.sys.Fs.make_dir_all(skill_dir.clone())?
+        let skill_ref = std.path.join(skill_dir, "ref.md")
+        std.sys.write_text(allowed_file.clone(), "export const ok = 1\n")?
+        std.sys.write_text(outside_file.clone(), "{\"answer\":42}\n")?
+        std.sys.write_text(skill_ref.clone(), "# Ref\n")?
+
+        let scope = host_blood.contracts.RunScope { mission_id: "m-sandbox", attempt_id: "a-sandbox" }
+        let call_outside = host_blood.toolkits.codemode.ToolCall {
+            call_id: 1u64,
+            name: "read",
+            args_json: "{\"path\":${std.json.encode(outside_file)}}",
+        }
+        let .Some(r_out) = host_blood.run_cli.sandbox_external_tool_reply(
+            froot.clone(),
+            .Some(froot.clone()),
+            froot.clone(),
+            scope.clone(),
+            call_outside.clone(),
+        ) else { assert false; return }
+        assert !r_out.ok && r_out.result_json.contains("forbidden")
+
+        let .Some(r_no_root) = host_blood.run_cli.sandbox_external_tool_reply(
+            oroot.clone(),
+            .None,
+            froot.clone(),
+            scope.clone(),
+            call_outside,
+        ) else { assert false; return }
+        assert !r_no_root.ok && r_no_root.result_json.contains("forbidden")
+
+        let call_inside = host_blood.toolkits.codemode.ToolCall {
+            call_id: 2u64,
+            name: "read",
+            args_json: "{\"path\":${std.json.encode(allowed_file)}}",
+        }
+        let .Some(r_in) = host_blood.run_cli.sandbox_external_tool_reply(
+            froot.clone(),
+            .Some(froot.clone()),
+            froot.clone(),
+            scope.clone(),
+            call_inside,
+        ) else { assert false; return }
+        assert r_in.ok && r_in.result_json.contains("export const ok = 1")
+
+        let call_skill = host_blood.toolkits.codemode.ToolCall {
+            call_id: 3u64,
+            name: "read",
+            args_json: "{\"path\":${std.json.encode(skill_ref)}}",
+        }
+        let .Some(r_skill) = host_blood.run_cli.sandbox_external_tool_reply(
+            oroot,
+            .None,
+            froot,
+            scope,
+            call_skill,
+        ) else { assert false; return }
+        assert r_skill.ok && r_skill.result_json.contains("# Ref")
+    }
+}

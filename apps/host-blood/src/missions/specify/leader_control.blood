@@ -351,8 +351,7 @@ priv fn lc_validate_parallel(
                 if !projects.contains(project_id.clone()) { return false }
                 match step.clone() {
                     .ContractFreeze { summary, .. } => {
-                        if summary.trim().is_empty() || summary.len() > 1024u64
-                            || !dependencies.is_empty() { return false }
+                        if summary.trim().is_empty() || !dependencies.is_empty() { return false }
                         if freeze_projects.contains(project_id.clone()) { return false }
                         freeze_projects.push(project_id.clone())
                     },
@@ -534,14 +533,14 @@ priv fn lc_references(
 priv fn lc_validate_handoff(
     handoff: LeaderControlHandoff, references: Vec<str>,
 ) -> Option<str> {
-    if !lc_bounded(handoff.objective.clone(), 2048u64)
+    if handoff.objective.trim().is_empty()
         || handoff.acceptance_checks.len() < 1u64 || handoff.acceptance_checks.len() > 16u64
     {
         return .Some("invalid_handoff".clone())
     }
     let checks: Vec<str> = []
     for check in handoff.acceptance_checks.view_of() {
-        if !lc_bounded(check.clone(), 1024u64) || checks.contains(check.clone()) {
+        if check.trim().is_empty() || checks.contains(check.clone()) {
             return .Some("invalid_handoff".clone())
         }
         checks.push(check.clone())
@@ -572,7 +571,7 @@ priv fn lc_validate_handoff(
     let todos: Vec<str> = []
     for todo in handoff.todos.view_of() {
         if !lc_bounded(todo.id.clone(), 64u64) || todos.contains(todo.id.clone())
-            || !lc_bounded(todo.text.clone(), 256u64)
+            || todo.text.trim().is_empty()
         {
             return .Some("invalid_handoff_todos".clone())
         }
@@ -691,7 +690,7 @@ priv fn lc_validate_pre_launch(
         }
         if !valid_id || !projects.contains(slice.project_id.clone())
             || slice.title.trim().is_empty() || slice.title.len() > 128u64
-            || slice.objective.trim().is_empty() || slice.objective.len() > 2048u64
+            || slice.objective.trim().is_empty()
             || !deps_ok || !worker_ok || ids.contains(slice.id.clone())
         {
             return .Err("graph_invalid".clone())
@@ -1142,7 +1141,7 @@ priv fn lc_validate_rework_graph(
     for slice in slices.view_of() {
         if !lc_valid_slice_id(slice.id.clone())
             || slice.title.trim().is_empty() || slice.title.len() > 128u64
-            || slice.objective.trim().is_empty() || slice.objective.len() > 2048u64
+            || slice.objective.trim().is_empty()
             || slice.depends_on.len() > 32u64
             || !projects.contains(slice.project_id.clone())
             || merged.contains(slice.project_id.clone())

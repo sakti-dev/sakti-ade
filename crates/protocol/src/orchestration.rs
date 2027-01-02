@@ -109,12 +109,12 @@ impl LaunchOrchestration {
 impl SliceHandoff {
     fn validate(&self, references: &BTreeSet<String>) -> Result<(), &'static str> {
         let mut checks = BTreeSet::new();
-        if !bounded(&self.objective, 2048)
+        if self.objective.trim().is_empty()
             || !(1..=16).contains(&self.acceptance_checks.len())
             || self
                 .acceptance_checks
                 .iter()
-                .any(|check| !bounded(check, 1024) || !checks.insert(check))
+                .any(|check| check.trim().is_empty() || !checks.insert(check))
             || self.owned_paths.len() > 32
             || self.owned_paths.iter().any(|path| {
                 !bounded(path, 1024)
@@ -137,7 +137,7 @@ impl SliceHandoff {
             || self.todos.iter().any(|todo| {
                 !bounded(&todo.id, 64)
                     || !todos.insert(todo.id.as_str())
-                    || !bounded(&todo.text, 256)
+                    || todo.text.trim().is_empty()
             })
         {
             return Err("invalid_handoff_todos");
@@ -624,9 +624,7 @@ fn validate_parallel(
                 return Err("unknown_orchestration_project");
             }
             OrchestrationStep::ContractFreeze { summary, .. }
-                if summary.trim().is_empty()
-                    || summary.len() > 1024
-                    || !dependencies.is_empty() =>
+                if summary.trim().is_empty() || !dependencies.is_empty() =>
             {
                 return Err("invalid_contract_freeze");
             }

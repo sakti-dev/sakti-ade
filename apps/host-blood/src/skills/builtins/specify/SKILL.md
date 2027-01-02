@@ -57,12 +57,21 @@ probing speculative workspace files like `mission.json` or `spec.md`.
 At Build kickoff:
 1. Call `orchestration.status` first to read the frozen spec, approved mode,
    exact `step_id`s, ready Projects, and valid `reference_ids`.
-2. Provide one handoff per approved Worker/contract step with:
-   - `step_id`: exact match to the approved plan (no missing or invented IDs).
-   - `objective`: self-contained task description for a Worker with no prior chat context.
+2. Provide one handoff per approved Worker step in `handoff_step_ids` (no length cap on `objective`, `todos[].text`, or `acceptance_checks` — prioritize completeness so a small, low-thinking Worker can start editing immediately with zero guessing):
+   - `step_id`: exact match to `handoff_step_ids`. For **`seq`**, send **one** handoff with `step_id: "builder"` (carrying the approved `todo` IDs in `todos`). For **`dag`/`max`**, send one handoff per approved `work_slice` step ID (never for `contract_freeze` or `verify`, no missing or invented IDs).
+   - `objective`: put the **full** detailed, self-contained execution brief here (not collapsed into `todos[0].text`). Include every fact you verified in the repo:
+     - exact file paths for **every** file the slice must change (never drop a secondary approved file like a companion HMR/lifecycle hook module),
+     - exact import paths (verified against aliases/tsconfig — never "check tsconfig"; for **every** relative import, count the directory depth segment-by-segment from the importing file's directory to the target, e.g. from `packages/reactivity/src/dep.ts` to `packages/shared/src/telemetry` is `../../shared/src/telemetry`, **never** `../shared/...`),
+     - exact function/class/line anchors paired with a unique verbatim code anchor string and local variable names for **every** edit site (including mount, update/reload, and unmount/cleanup paths when a contract has paired hooks),
+     - concrete **before/after** or exact new call-pattern snippets for every required edit — never restate existing code as a no-op (e.g. never write *"keep the existing guarded call"* when a real change or missing call is required),
+     - edge cases to handle explicitly, and for `max`, the exact frozen contract signatures and an explicit rule not to modify frozen files.
+     - **Zero decision deferral:** do **not** write *"if needed"*, *"as needed"*, *"if applicable"*, *"verify whether X is required ... and implement if so"*, or *"cross-check upstream PR"*. Decide from the observed source files right now and give the Worker one unambiguous action.
    - `reference_ids`: only IDs returned by `orchestration.status`.
-   - `todos`: break work down with at least one `required: true` item.
-   - `acceptance_checks`: concrete, verifiable commands or assertions (never vague "test it").
-   - `owned_paths`: narrow, **disjoint** paths across parallel slices on the same Project (also used for Mission Board routing).
-3. If `orchestration.launch` rejects overlapping `owned_paths` or a mismatched
+   - `todos`: keep each item crisp, atomic, ordered, and action-first (naming its exact file/symbol and change, not vague problem statements and not pasting the entire objective into one todo) with boolean `required: true` or `required: false` on **every** todo item. **Every handoff MUST include:**
+     - `required: true` implementation todos covering every required edit site/file in the slice, AND
+     - **at least one dedicated `required: true` test todo** (never `required: false`, and never omitted just because tests appear in `acceptance_checks`) naming the real spec file(s) and runnable test command or regression assertion to add/execute.
+   - `acceptance_checks`: concrete, runnable test/typecheck commands verified against the repo's scripts/spec files (never vague "test it" or mismatched script names).
+   - `owned_paths`: narrow, file-level paths covering **every** source (and test, if modified) file the slice edits (including `seq`'s `builder` handoff), strictly **disjoint** across parallel `dag`/`max` slices on the same Project, and never including files frozen by `contract_freeze`.
+3. If calling `orchestration.launch` from Code Mode, **always invoke and return `await orchestration.launch({ handoffs })` in the same script** and confirm the reply (never stop after only defining the object).
+4. If `orchestration.launch` rejects overlapping `owned_paths` or a mismatched
    step, fix the reported conflict and resubmit cleanly.

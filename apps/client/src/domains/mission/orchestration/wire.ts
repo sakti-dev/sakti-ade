@@ -102,7 +102,8 @@ function step(x: unknown): x is PlanStep {
       return (
         uuid(x.project_id) &&
         agentConfiguration(x.agent) &&
-        nonblank(x.summary, 1024) &&
+        typeof x.summary === "string" &&
+        x.summary.trim().length > 0 &&
         count === 0
       );
     case "verify":

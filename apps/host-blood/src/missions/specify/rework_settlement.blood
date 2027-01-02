@@ -473,7 +473,7 @@ priv fn rw_validate_graph_tx(
         if retired_ids.contains(slice.id.clone())
             || !lc_valid_slice_id(slice.id.clone())
             || slice.title.trim().is_empty() || slice.title.len() > 128u64
-            || slice.objective.trim().is_empty() || slice.objective.len() > 2048u64
+            || slice.objective.trim().is_empty()
             || slice.depends_on.len() > 32u64
             || !projects.contains(slice.project_id.clone())
             || merged.contains(slice.project_id.clone())
