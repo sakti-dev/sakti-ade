@@ -9,7 +9,7 @@ namespace host_blood.missions.specify
 pub const BOARD_WAKE_DEBOUNCE_MS: u64 = 2000u64
 pub const BOARD_WAKE_BURST_COUNT: u64 = 3u64
 priv const BOARD_WAKE_PROMPT_PREFIX: str =
-    "Urgent Build board updates arrived from Workers. Review them (call board.read if details are needed), then respond with board.post(kind='decision'), apply a safe action via work_slice.manage, or ask the user if approved scope/contracts must change.\n\n"
+    "Urgent Build board updates arrived from Workers. Review them (call board.read if details are needed), then respond with board.post({ in_reply_to: <seq>, kind: \"decision\", title: ..., summary: ... }), apply a safe action via work_slice.manage, or ask the user if approved scope/contracts must change.\n\n"
 
 @derive(std.Json)
 priv struct BoardWakeOperation {
@@ -43,6 +43,10 @@ priv struct BwUrgentRow {
     pub summary: str,
     pub details: str,
     pub created_ms: i64,
+    pub thread_id: Option<i64>,
+    pub in_reply_to: Option<i64>,
+    pub expect_reply: i64,
+    pub wake: i64,
 }
 
 priv fn bw_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { sql.Error } {
@@ -202,6 +206,12 @@ priv fn settle_board_wake_tx(
     let op_opt: Option<BoardWakeOperation> = try std.json.decode<BoardWakeOperation>(payload)
     let .Some(op) = op_opt else { return }
     if op.source != "board_wake" { return }
+    let can_retry = host_blood.missions.board.record_leader_wake_failure_tx(
+        tx, op.build_id.clone(), mission_id.clone(), op.post_seqs.clone(), "leader_wake_failed", ts_ms,
+    )?
+    if !can_retry {
+        return
+    }
     let _ = tx.exec(
         sql"UPDATE board_cursors
             SET last_wake_seq=${op.prev_wake_seq.to_i64()},
@@ -266,7 +276,9 @@ pub fn queue_board_wake_with_debounce(
                         sql"SELECT seq AS seq, author_role AS author_role, slice_id AS slice_id,
                                    attempt_id AS attempt_id, kind AS kind, mentions_json AS mentions_json,
                                    paths_json AS paths_json, title AS title, summary AS summary,
-                                   details AS details, created_ms AS created_ms
+                                   details AS details, created_ms AS created_ms,
+                                   thread_id AS thread_id, in_reply_to AS in_reply_to,
+                                   expect_reply AS expect_reply, wake AS wake
                             FROM board_posts
                             WHERE build_id=${candidate.build_id.clone()}
                               AND seq>$prev_wake
@@ -303,7 +315,9 @@ pub fn queue_board_wake_with_debounce(
                             mentions,
                             paths: paths.clone(),
                         }
-                        if !(host_blood.missions.board.classify_post(route_post, leader_target.clone(), graph.clone()) is .UrgentSteer) {
+                        let force_wake = row.wake != 0i64 || row.expect_reply != 0i64
+                        let classified = host_blood.missions.board.classify_post(route_post, leader_target.clone(), graph.clone())
+                        if !force_wake && !(classified is .UrgentSteer) {
                             continue
                         }
                         if !has_first {
@@ -334,6 +348,9 @@ pub fn queue_board_wake_with_debounce(
                             summary: row.summary.clone(),
                             paths,
                             has_details: !row.details.is_empty(),
+                            thread_id: match row.thread_id { .Some(v) if v >= 0i64 => .Some(v.to_u64()), _ => .None },
+                            in_reply_to: match row.in_reply_to { .Some(v) if v >= 0i64 => .Some(v.to_u64()), _ => .None },
+                            expect_reply: .Some(row.expect_reply != 0i64),
                             graph_impact: impact,
                         })
                         urgent_seqs.push(row.seq.to_u64())
@@ -343,6 +360,9 @@ pub fn queue_board_wake_with_debounce(
                     if urgent_items.len() < BOARD_WAKE_BURST_COUNT && age < debounce_ms {
                         return .None
                     }
+                    let (waiting, owed) = host_blood.missions.board.open_request_reminders_tx(
+                        tx, candidate.build_id.clone(), "leader", candidate.mission_id.clone(), .None,
+                    )?
                     // Pack whole JSON items within TEXT_LIMIT (never slicing mid-JSON).
                     let packed_items: Vec<host_blood.missions.board.BoardNoticeItem> = []
                     let packed_seqs: Vec<u64> = []
@@ -351,7 +371,9 @@ pub fn queue_board_wake_with_debounce(
                     for idx in 0..urgent_items.len() {
                         let candidate_items = packed_items.clone()
                         candidate_items.push(urgent_items[idx].clone())
-                        let notice = host_blood.missions.board.format_board_notice("board_wake", candidate_items, [])
+                        let notice = host_blood.missions.board.format_board_notice_with_reminders(
+                            "board_wake", candidate_items, [], waiting.clone(), owed.clone(),
+                        )
                         let next_prompt = "${BOARD_WAKE_PROMPT_PREFIX}${notice}"
                         if !packed_items.is_empty() && next_prompt.len() > TEXT_LIMIT {
                             break
@@ -373,7 +395,7 @@ pub fn queue_board_wake_with_debounce(
         let request_id = std.Uuid.text(std.Uuid.v4() ?? return false)
         let receipt = std.json.encode(BoardWakeOperation {
             build_id: candidate.build_id.clone(),
-            post_seqs: seqs,
+            post_seqs: seqs.clone(),
             prev_wake_seq: prev_wake,
             max_post_seq: max_seq,
             prompt: prompt.clone(),
@@ -390,6 +412,7 @@ pub fn queue_board_wake_with_debounce(
                 requested_json: .Some(receipt),
                 board_build: .Some(candidate.build_id.clone()),
                 board_wake_max_seq: .Some(max_seq),
+                board_wake_seqs: seqs,
             },
             candidate.revision.to_u64(),
             ts_ms,

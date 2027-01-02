@@ -889,7 +889,16 @@ priv fn store_claim_next(path: str, attempt_id: str, ts_ms: u64) -> Option<host_
                         loaded
                     },
                 }
-                match slice_gate(graph, record.slice_id.clone(), global_busy.clone(), running_count, CAPACITY) {
+                let busy_for_slice = if record.attempt_id.is_some()
+                    && global_busy.lookup(record.project_id.clone()) == .Some(record.slice_id.clone())
+                {
+                    let copy = global_busy.clone()
+                    let _ = copy.remove(record.project_id.clone())
+                    copy
+                } else {
+                    global_busy.clone()
+                }
+                match slice_gate(graph, record.slice_id.clone(), busy_for_slice, running_count, CAPACITY) {
                     .Ready => {
                         chosen = .Some(record)
                         break
@@ -1096,6 +1105,8 @@ priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Cl
                         fail Error.StaleAttempt
                     }
                     clear_control_intent(tx, claim.attempt_id.clone(), ts_ms)?
+                    host_blood.missions.board.drop_attempt_board_steers_tx(tx, build_id.clone(), claim.attempt_id.clone())?
+                    host_blood.missions.board.settle_open_requests_failed_tx(tx, build_id.clone(), "worker", slice_id.clone(), code.clone(), ts_ms)?
                     append_activity_tx(
                         tx, build_id.clone(), claim.attempt_id.clone(), ts_ms,
                         host_blood.conversations.Event.TurnFinished {
@@ -1110,6 +1121,50 @@ priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Cl
                     return ()
                 }
                 fail Error.StaleAttempt
+            }
+            // Race fix: if a reply/steer arrived between `park_graph_chat` and
+            // `store_finish_worker(.Interrupted)`, atomically requeue instead of parking.
+            if plan.state == "interrupted" && plan.error_code == .Some("host_interrupted")
+                && host_blood.missions.board.has_queued_board_steer_tx(tx, build_id.clone(), claim.attempt_id.clone(), generation)?
+            {
+                let parked_hit: Option<i64> = if table_exists(tx, "blood_graph_chat_parked")? {
+                    tx.scalar_opt<i64>(
+                        sql"SELECT 1 FROM blood_graph_chat_parked WHERE attempt_id=${claim.attempt_id.clone()} AND closing=0 LIMIT 1",
+                    )?
+                } else {
+                    .None
+                }
+                if parked_hit is .Some(_) {
+                    if host_blood.missions.recovery.next_persisted_generation(generation) is .Some(next_gen) {
+                        let _ = tx.exec(
+                            sql"UPDATE blood_multi_worker_control
+                                SET intent=NULL, requeued=1, generation=${next_gen.to_i64()}, updated_ms=${ts_ms.to_i64()}
+                                WHERE attempt_id=${claim.attempt_id.clone()} AND generation=${generation.to_i64()}",
+                        )?
+                        host_blood.missions.board.bump_board_steers_generation_tx(
+                            tx, build_id.clone(), claim.attempt_id.clone(), generation, next_gen,
+                        )?
+                        let _ = tx.exec(
+                            sql"UPDATE blood_multi_slices
+                                SET state='queued', error_code=NULL, diff_paths=NULL, diff_patch=NULL, updated_ms=${ts_ms.to_i64()}
+                                WHERE build_id=${build_id.clone()} AND slice_id=${slice_id.clone()}
+                                  AND state='running' AND attempt_id=${claim.attempt_id.clone()}",
+                        )?
+                        let _ = tx.exec(
+                            sql"UPDATE blood_multi_attempts SET state='interrupted', ended_ms=${ts_ms.to_i64()}
+                                WHERE attempt_id=${claim.attempt_id.clone()} AND build_id=${build_id.clone()}
+                                  AND slice_id=${slice_id.clone()} AND state='active'",
+                        )?
+                        append_activity_tx(
+                            tx, build_id.clone(), claim.attempt_id.clone(), ts_ms,
+                            host_blood.conversations.Event.TurnFinished {
+                                status: "interrupted",
+                                error: .Some("host_interrupted"),
+                            },
+                        )?
+                        return ()
+                    }
+                }
             }
             let (diff_paths, diff_patch) = diff_columns(plan.clone())
             let updated = tx.exec(
@@ -1130,6 +1185,17 @@ priv fn store_finish_worker(path: str, claim: host_blood.missions.work_slices.Cl
             )?
             if ended != 1i64 {
                 fail Error.StaleAttempt
+            }
+            if plan.state == "awaiting_integration" {
+                host_blood.missions.board.drop_attempt_board_steers_tx(tx, build_id.clone(), claim.attempt_id.clone())?
+                host_blood.missions.board.close_asker_requests_tx(tx, build_id.clone(), "worker", claim.attempt_id.clone(), "worker_finished", ts_ms)?
+                host_blood.missions.board.settle_open_requests_receipt_tx(tx, build_id.clone(), "worker", claim.attempt_id.clone(), .Some(slice_id.clone()), .None, ts_ms)?
+            } else if plan.state == "failed" || (plan.state == "interrupted" && plan.error_code != .Some("host_interrupted")) {
+                host_blood.missions.board.drop_attempt_board_steers_tx(tx, build_id.clone(), claim.attempt_id.clone())?
+                host_blood.missions.board.settle_open_requests_failed_tx(
+                    tx, build_id.clone(), "worker", slice_id.clone(),
+                    plan.error_code.clone() ?? "worker_failed", ts_ms,
+                )?
             }
             append_activity_tx(
                 tx, build_id.clone(), claim.attempt_id.clone(), ts_ms,
@@ -1467,6 +1533,10 @@ priv fn store_recover(path: str, ts_ms: u64) -> u64 needs { std.sys.Fs, std.sys.
                      WHERE attempt_id=${attempt_id.clone()} AND state='active'",
                 )?
                 clear_control_intent(tx, attempt_id.clone(), ts_ms)?
+                if code != "host_interrupted" {
+                    host_blood.missions.board.drop_attempt_board_steers_tx(tx, build_id.clone(), attempt_id.clone())?
+                    host_blood.missions.board.settle_open_requests_failed_tx(tx, build_id.clone(), "worker", slice_id.clone(), code.clone(), ts_ms)?
+                }
                 append_activity_tx(
                     tx, build_id, attempt_id, ts_ms,
                     host_blood.conversations.Event.TurnFinished {

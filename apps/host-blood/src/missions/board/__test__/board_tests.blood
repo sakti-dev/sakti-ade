@@ -99,53 +99,261 @@ test "board store enforces UUIDv4, reserved prefixes, decision role, and replay"
                 }
                 assert insert_board_post_tx(
                     tx, worker.clone(),
-                    BoardPostArgs { request_id: "note:1", kind: "discovery", title: "t", summary: "s" },
+                    BoardPostArgs { request_id: .Some("note:1"), kind: "discovery", title: "t", summary: "s" },
                     10u64, false, false,
                 )? is .Err("reserved_request_id")
                 assert insert_board_post_tx(
                     tx, worker.clone(),
-                    BoardPostArgs { request_id: "not-a-uuid", kind: "discovery", title: "t", summary: "s" },
+                    BoardPostArgs { request_id: .Some("not-a-uuid"), kind: "discovery", title: "t", summary: "s" },
                     10u64, false, false,
                 )? is .Err("invalid_request")
                 assert insert_board_post_tx(
                     tx, worker.clone(),
-                    BoardPostArgs { request_id: "11111111-1111-4111-8111-11111111111A", kind: "discovery", title: "t", summary: "s" },
+                    BoardPostArgs { request_id: .Some("11111111-1111-4111-8111-11111111111A"), kind: "discovery", title: "t", summary: "s" },
                     10u64, false, false,
                 )? is .Err("invalid_request")
                 assert insert_board_post_tx(
                     tx, worker.clone(),
-                    BoardPostArgs { request_id: BOARD_TEST_UUID_4, kind: "discovery", title: "t", summary: "s", paths: .Some(["../secret"]) },
+                    BoardPostArgs { request_id: .Some(BOARD_TEST_UUID_4), kind: "discovery", title: "t", summary: "s", paths: .Some(["../secret"]) },
                     10u64, false, false,
                 )? is .Err("invalid_request")
                 assert insert_board_post_tx(
                     tx, worker.clone(),
-                    BoardPostArgs { request_id: BOARD_TEST_UUID_1, kind: "decision", title: "t", summary: "s" },
+                    BoardPostArgs { request_id: .Some(BOARD_TEST_UUID_1), kind: "decision", title: "t", summary: "s" },
                     10u64, false, false,
                 )? is .Err("forbidden_kind")
                 let ok1 = insert_board_post_tx(
                     tx, worker.clone(),
-                    BoardPostArgs { request_id: BOARD_TEST_UUID_2, kind: "discovery", title: "Found", summary: "Detail" },
+                    BoardPostArgs { request_id: .Some(BOARD_TEST_UUID_2), kind: "discovery", title: "Found", summary: "Detail" },
                     10u64, false, false,
                 )?
-                assert ok1 is .Ok(BoardPostResult { seq: 1u64, urgent: false, replayed: false })
+                assert ok1 is .Ok(BoardPostResult { seq: 1u64, urgent: false, replayed: false, .. })
                 let replay = insert_board_post_tx(
                     tx, worker,
-                    BoardPostArgs { request_id: BOARD_TEST_UUID_2, kind: "discovery", title: "Found", summary: "Detail" },
+                    BoardPostArgs { request_id: .Some(BOARD_TEST_UUID_2), kind: "discovery", title: "Found", summary: "Detail" },
                     11u64, false, false,
                 )?
-                assert replay is .Ok(BoardPostResult { seq: 1u64, urgent: false, replayed: true })
+                assert replay is .Ok(BoardPostResult { seq: 1u64, urgent: false, replayed: true, .. })
                 let dec = insert_board_post_tx(
                     tx, leader,
-                    BoardPostArgs { request_id: BOARD_TEST_UUID_3, kind: "decision", title: "Use nullable", summary: "Keep old field" },
+                    BoardPostArgs { request_id: .Some(BOARD_TEST_UUID_3), kind: "decision", title: "Use nullable", summary: "Keep old field" },
                     12u64, false, false,
                 )?
-                assert dec is .Ok(BoardPostResult { seq: 2u64, urgent: true, replayed: false })
+                assert dec is .Ok(BoardPostResult { seq: 2u64, urgent: true, replayed: false, .. })
                 let steers = tx.scalar<i64>(sql"SELECT count(*) FROM board_steers WHERE attempt_id='att-1' AND state='queued'")?
                 assert steers == 1i64
                 true
             })?
         }
         assert ok
+    }
+}
+
+test "board v2 supports optional request_id, bare mentions, threads, waiting_on guard, and parked wake generation bump" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("board-v2")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "host.sqlite")
+        let _ = provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+            let _ = sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+            let _ = sql.exec_script(host_blood.missions.workers.GRAPH_CHAT_SCHEMA)?
+            let _ = sql.exec_script("""
+                CREATE TABLE mission_delivery_gate(
+                    mission_id TEXT PRIMARY KEY NOT NULL,
+                    spec_revision INTEGER NOT NULL,
+                    approved_revision INTEGER,
+                    build_id TEXT
+                );
+            """)?
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                ensure_board_schema_tx(tx)?
+                let _ = tx.exec(sql"INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms) VALUES('b1','m1',1,'req-1','{}',1)")?
+                let _ = tx.exec(sql"INSERT INTO blood_multi_slices VALUES('b1',0,'api','p1','API','[]','[]','interrupted','att-api','abc','host_interrupted',NULL,NULL,1,1)")?
+                let _ = tx.exec(sql"INSERT INTO blood_multi_slices VALUES('b1',1,'web','p2','Web','[\"api\"]','[]','queued',NULL,NULL,NULL,NULL,NULL,1,1)")?
+                let _ = tx.exec(sql"INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms) VALUES('att-api','b1','api','interrupted',1,2)")?
+                let _ = tx.exec(sql"INSERT INTO blood_multi_worker_control(attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms) VALUES('att-api','b1','api','m1',NULL,0,0,1)")?
+                let _ = tx.exec(sql"INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES('m1',1,1,'b1')")?
+                let _ = tx.exec(sql"INSERT INTO blood_graph_chat_parked(attempt_id,build_id,slice_id,mission_id,history_json,closing,created_ms) VALUES('att-api','b1','api','m1','{\"original\":{\"user_text\":\"u\",\"assistant_text\":\"a\"},\"recent\":[]}',0,1)")?
+                let worker = BoardAuthor {
+                    mission_id: "m1", build_id: "b1", role: .Worker,
+                    slice_id: .Some("api"), attempt_id: .Some("att-api"), generation: 0u64,
+                }
+                let leader = BoardAuthor {
+                    mission_id: "m1", build_id: "b1", role: .Leader,
+                    slice_id: .None, attempt_id: .None, generation: 0u64,
+                }
+                // Bare mention to queued downstream 'web' does NOT open a deadlocking board_request on 'web'.
+                let q = insert_board_post_tx(
+                    tx, worker.clone(),
+                    BoardPostArgs {
+                        kind: "contract_note",
+                        title: "Rename field",
+                        summary: "Keep old alias or rename?",
+                        mentions: .Some(["leader", "web"]),
+                        expect_reply: .Some(true),
+                    },
+                    10u64, false, false,
+                )?
+                let .Ok(q_res) = q else { assert false; return false }
+                assert q_res.awaiting_reply == .Some(true)
+                assert q_res.live_targets == .Some(["leader"])
+                assert q_res.queued_mentions == .Some(["slice:web"])
+                // Duplicate ask to leader is rejected by waiting_on guard.
+                let dup = insert_board_post_tx(
+                    tx, worker.clone(),
+                    BoardPostArgs {
+                        kind: "question",
+                        title: "Again",
+                        summary: "Hello?",
+                        mentions: .Some(["leader"]),
+                        expect_reply: .Some(true),
+                    },
+                    11u64, false, false,
+                )?
+                assert dup is .Err(msg) && msg.contains("already_waiting_on_leader")
+                // Leader reply wakes parked worker AND bumps steer generation to 1 (NOT dropped at 0).
+                let r = insert_board_post_tx(
+                    tx, leader.clone(),
+                    BoardPostArgs {
+                        kind: "decision",
+                        title: "Keep alias",
+                        summary: "Keep deprecated alias for one release.",
+                        in_reply_to: .Some(q_res.seq),
+                    },
+                    12u64, false, false,
+                )?
+                let .Ok(r_res) = r else { assert false; return false }
+                assert r_res.thread_id == .Some(q_res.seq)
+                let slice_state = tx.scalar<str>(sql"SELECT state FROM blood_multi_slices WHERE build_id='b1' AND slice_id='api'")?
+                assert slice_state == "queued"
+                let gen = tx.scalar<i64>(sql"SELECT generation FROM blood_multi_worker_control WHERE attempt_id='att-api'")?
+                assert gen == 1i64
+                let steer_gen = tx.scalar<i64>(sql"SELECT generation FROM board_steers WHERE attempt_id='att-api' AND state='queued'")?
+                assert steer_gen == 1i64
+                let req_state = tx.scalar<str>(sql"SELECT state FROM board_requests WHERE request_seq=${q_res.seq.to_i64()} AND target_role='leader'")?
+                assert req_state == "replied"
+                // Passive thanks reply defaults to wake=false and does not enqueue a wake.
+                let thanks = insert_board_post_tx(
+                    tx, worker.clone(),
+                    BoardPostArgs {
+                        kind: "discovery",
+                        title: "Ack",
+                        summary: "Got it",
+                        in_reply_to: .Some(r_res.seq),
+                    },
+                    13u64, false, false,
+                )?
+                let .Ok(t_res) = thanks else { assert false; return false }
+                assert t_res.thread_id == .Some(q_res.seq)
+                assert t_res.wake == .Some(false)
+                // Filtered board.read does NOT advance scalar last_seen_seq.
+                let _ = board_read_for_reader_tx(
+                    tx, "b1",
+                    BoardReadArgs { kind: .Some("decision"), mark_read: .Some(true) },
+                    .Some(BoardReader { kind: "attempt", id: "att-api" }),
+                    14u64,
+                )?
+                let cur_after_filter = tx.scalar_opt<i64>(
+                    sql"SELECT last_seen_seq FROM board_cursors WHERE build_id='b1' AND reader_kind='attempt' AND reader_id='att-api'",
+                )? ?? 0i64
+                assert cur_after_filter == 0i64
+                // Unfiltered board.read advances scalar last_seen_seq.
+                let _ = board_read_for_reader_tx(
+                    tx, "b1",
+                    BoardReadArgs { unread_only: .Some(true), mark_read: .Some(true) },
+                    .Some(BoardReader { kind: "attempt", id: "att-api" }),
+                    15u64,
+                )?
+                let cur_after_unfiltered = tx.scalar<i64>(
+                    sql"SELECT last_seen_seq FROM board_cursors WHERE build_id='b1' AND reader_kind='attempt' AND reader_id='att-api'",
+                )?
+                assert cur_after_unfiltered >= r_res.seq.to_i64()
+                true
+            })?
+        }
+    }
+}
+
+test "board v2 guards wake summary clamp, implicit decision settle, retry cap, and receipt dedupe" {
+    provide { std.sys.Host } {
+        // 1. Long summary (> 600B) is clamped in wake envelopes so TEXT_LIMIT=8192 is never wedged.
+        let long_sum = ""
+        for _ in 0..100 { long_sum.push("0123456789") }
+        let clamped = clamp_notice_item(BoardNoticeItem {
+            seq: 1u64, from: "worker:api", kind: "blocker", authoritative: false,
+            attempt_status: "active", title: "Huge trace", summary: long_sum,
+            paths: [], has_details: false,
+        })
+        assert clamped.truncated == .Some(true)
+        assert clamped.has_details
+        assert clamped.summary.len() <= BOARD_WAKE_SUMMARY_MAX + 4u64
+
+        let dir = std.r#test.TempDir.with_prefix("board-v2-e2e")?
+        defer { let _ = try dir.close() }
+        let path = std.path.join(dir.path(), "host.sqlite")
+        let _ = provide { sql.sqlite.Open(path.clone(), host_blood.db.db_open_options()) } {
+            let _ = sql.exec_script(host_blood.missions.delivery.MULTI_SCHEDULER_SQLITE_SCHEMA)?
+            let _ = sql.exec_script(host_blood.missions.delivery.MULTI_CONTROL_SCHEMA)?
+            let _ = sql.exec_script(host_blood.missions.workers.GRAPH_CHAT_SCHEMA)?
+            let _ = sql.exec_script("""
+                CREATE TABLE mission_delivery_gate(
+                    mission_id TEXT PRIMARY KEY NOT NULL,
+                    spec_revision INTEGER NOT NULL,
+                    approved_revision INTEGER,
+                    build_id TEXT
+                );
+            """)?
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                ensure_board_schema_tx(tx)?
+                let _ = tx.exec(sql"INSERT INTO blood_multi_builds(build_id,mission_id,revision,request_id,graph_json,created_ms) VALUES('b1','m1',1,'req-1','{}',1)")?
+                let _ = tx.exec(sql"INSERT INTO blood_multi_slices VALUES('b1',0,'api','p1','API','[]','[]','running','att-api','abc',NULL,NULL,NULL,1,1)")?
+                let _ = tx.exec(sql"INSERT INTO blood_multi_attempts(attempt_id,build_id,slice_id,state,started_ms,ended_ms) VALUES('att-api','b1','api','active',1,NULL)")?
+                let _ = tx.exec(sql"INSERT INTO blood_multi_worker_control(attempt_id,build_id,slice_id,mission_id,intent,generation,requeued,updated_ms) VALUES('att-api','b1','api','m1',NULL,0,0,1)")?
+                let _ = tx.exec(sql"INSERT INTO mission_delivery_gate(mission_id,spec_revision,approved_revision,build_id) VALUES('m1',1,1,'b1')")?
+                let worker = BoardAuthor {
+                    mission_id: "m1", build_id: "b1", role: .Worker,
+                    slice_id: .Some("api"), attempt_id: .Some("att-api"), generation: 0u64,
+                }
+                let leader = BoardAuthor {
+                    mission_id: "m1", build_id: "b1", role: .Leader,
+                    slice_id: .None, attempt_id: .None, generation: 0u64,
+                }
+                // 2. Worker opens request #1 -> implicit Leader decision without in_reply_to settles it.
+                let .Ok(q1) = insert_board_post_tx(
+                    tx, worker.clone(),
+                    BoardPostArgs { kind: "question", title: "Pick format", summary: "JSON or TOML?", mentions: .Some(["leader"]) },
+                    10u64, false, false,
+                )? else { assert false; return false }
+                assert has_open_outbound_request_tx(tx, "b1", "worker", "att-api")?
+                let .Ok(_) = insert_board_post_tx(
+                    tx, leader,
+                    BoardPostArgs { kind: "decision", title: "Use JSON", summary: "Consistent with wire.", mentions: .Some(["api"]) },
+                    11u64, false, false,
+                )? else { assert false; return false }
+                assert !has_open_outbound_request_tx(tx, "b1", "worker", "att-api")?
+                assert tx.scalar<str>(sql"SELECT state FROM board_requests WHERE request_seq=${q1.seq.to_i64()} AND target_role='leader'")? == "replied"
+                // 3. Second request hits retry cap (2) and delivers failure notice with distinct dedupe_key.
+                let .Ok(q2) = insert_board_post_tx(
+                    tx, worker,
+                    BoardPostArgs { kind: "blocker", title: "Stuck", summary: "Fails twice", mentions: .Some(["leader"]) },
+                    12u64, false, false,
+                )? else { assert false; return false }
+                assert record_leader_wake_failure_tx(tx, "b1", "m1", [q2.seq], "auth_error", 13u64)?
+                assert !record_leader_wake_failure_tx(tx, "b1", "m1", [q2.seq], "auth_error", 14u64)?
+                assert tx.scalar<str>(sql"SELECT state FROM board_requests WHERE request_seq=${q2.seq.to_i64()} AND target_role='leader'")? == "failed"
+                assert tx.scalar<i64>(sql"SELECT count(*) FROM board_steers WHERE attempt_id='att-api' AND steer_kind='failure'")? == 1i64
+                // 4. Parked slice keeps its project busy in load_global_busy_projects_tx.
+                let _ = tx.exec(sql"UPDATE blood_multi_slices SET state='interrupted', error_code='host_interrupted' WHERE build_id='b1' AND slice_id='api'")?
+                let _ = tx.exec(sql"INSERT INTO blood_graph_chat_parked(attempt_id,build_id,slice_id,mission_id,history_json,closing,created_ms) VALUES('att-api','b1','api','m1','{}',0,15)")?
+                let busy = host_blood.missions.delivery.load_global_busy_projects_tx(tx)?
+                assert busy.contains("p1")
+                // 5. Team context renders leader, downstream, and proactive triggers.
+                true
+            })?
+        }
+        let ctx = build_worker_team_context(path, "b1", "api", "att-api", "p1")
+        assert ctx.contains("leader") && ctx.contains("expect_reply: true") && ctx.contains("Do NOT send thanks")
     }
 }
 
@@ -177,7 +385,7 @@ test "board cursor advances past Hidden rows without stalling and UTF-8 note mir
                     let req = "complete:att-ret:${i}"
                     let _ = insert_board_post_tx(
                         tx, api_author.clone(),
-                        BoardPostArgs { request_id: req, kind: "discovery", title: "Note ${i}", summary: "Info ${i}" },
+                        BoardPostArgs { request_id: .Some(req), kind: "discovery", title: "Note ${i}", summary: "Info ${i}" },
                         10u64 + i, true, true,
                     )?
                 }
@@ -241,7 +449,7 @@ test "board routes posts via orchestration_handoffs owned_paths overlap" {
                         slice_id: .Some("api"), attempt_id: .Some("att-api"), generation: 0u64,
                     },
                     BoardPostArgs {
-                        request_id: BOARD_TEST_UUID_4,
+                        request_id: .Some(BOARD_TEST_UUID_4),
                         kind: "discovery",
                         title: "Shared type quirk",
                         summary: "Check nullable timestamp",

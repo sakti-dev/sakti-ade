@@ -187,6 +187,7 @@ priv struct StartStrings {
     pub rework_build: Option<str> = .None,
     pub board_build: Option<str> = .None,
     pub board_wake_max_seq: Option<u64> = .None,
+    pub board_wake_seqs: Vec<u64> = [],
 }
 
 priv struct AppendDelta {
@@ -249,7 +250,12 @@ priv fn store_start(path: str, mission_id: str, request_id: str, strings: StartS
             if gate.build != .Some(build.clone()) {
                 fail StoreError.StaleRevision
             }
-            begin_board_wake(tx, mission_id, build, strings.board_wake_max_seq, ts_ms)?
+            begin_board_wake(tx, mission_id, build.clone(), strings.board_wake_max_seq, ts_ms)?
+            if !strings.board_wake_seqs.is_empty() {
+                host_blood.missions.board.stamp_delivered_leader_requests_tx(
+                    tx, build, mission_id.clone(), strings.turn_id.clone(), strings.board_wake_seqs.clone(),
+                )?
+            }
         }
         let _ = host_blood.db.sql_exec_tx(tx, 
             "INSERT INTO specify_turns(turn_id,mission_id,request_id,prompt,selection,revision_at_submit,state)
@@ -544,7 +550,14 @@ priv fn store_finish(path: str, mission_id: str, turn_id: str, terminal: Termina
         }
         settle_leader_launch(tx, turn_id, wanted == .Completed, wanted == .Interrupted)?
         settle_leader_rework(tx, turn_id, wanted == .Completed, wanted == .Interrupted, error.clone(), ts_ms)?
-        settle_board_wake_tx(tx, turn_id, wanted == .Completed, ts_ms)?
+        settle_board_wake_tx(tx, turn_id.clone(), wanted == .Completed, ts_ms)?
+        if wanted is .Completed {
+            if read_gate(tx, mission_id.clone())?.build is .Some(bid) {
+                host_blood.missions.board.settle_open_requests_receipt_tx(
+                    tx, bid, "leader", mission_id.clone(), .None, .Some(turn_id.clone()), ts_ms,
+                )?
+            }
+        }
         let conversation_id = mission_conversation(tx, mission_id.clone())?
         append_activity(
             tx,

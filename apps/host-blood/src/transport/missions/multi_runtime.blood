@@ -434,12 +434,16 @@ priv fn multi_worker_tick(path: str) -> i32 needs {
                     .Some(text) => "${text}\n\n",
                     .None => "",
                 }
+                let team_context = host_blood.missions.board.build_worker_team_context(
+                    path.clone(), claim.build.build_id.clone(), claim.slice.slice_id.clone(),
+                    claim.attempt_id.clone(), claim.slice.project_id.clone(),
+                )
                 let outcome = provide {
                     host_blood.missions.workers.Worker.Host(host_blood.missions.workers.RunConfig {
                         selection: worker, use_claim_base: true,
                         use_layered_workspace: true,
                         store_root: .Some(store_root.clone()),
-                        toolkit_tools: .Some(tools), toolkit_context: "${board_digest}${required}${worker_toolkit_context(skills)}",
+                        toolkit_tools: .Some(tools), toolkit_context: "${board_digest}${team_context}\n\n${required}${worker_toolkit_context(skills)}",
                         context_db: .Some(path.clone()),
                         graph_chat: true,
                     }),

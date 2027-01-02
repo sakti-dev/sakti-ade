@@ -25,6 +25,8 @@ pub enum AuthorRole {
     Host,
 }
 
+pub const BOARD_WAKE_SUMMARY_MAX: u64 = 600u64
+
 pub fn parse_post_kind(raw: str) -> Option<PostKind> {
     match raw {
         "discovery" => .Some(.Discovery),
@@ -67,6 +69,51 @@ pub fn compute_urgent(kind: PostKind, mentions: Vec<str>) -> bool {
     is_urgent_kind(kind) || !mentions.is_empty()
 }
 
+/// Resolve default `wake` flag for a post when caller omits `wake`.
+/// Replies to non-requests default to `false` to prevent "Thanks!" ping-pong loops.
+/// `expect_reply` or answering an open request ALWAYS forces `wake = true`.
+pub fn resolve_wake_flag(
+    kind: PostKind,
+    mentions: Vec<str>,
+    is_reply: bool,
+    answers_open_request: bool,
+    expect_reply: bool,
+    explicit_wake: Option<bool>,
+) -> bool {
+    if expect_reply || answers_open_request {
+        return true
+    }
+    if explicit_wake is .Some(flag) {
+        return flag
+    }
+    if is_reply {
+        return false
+    }
+    is_urgent_kind(kind) || !mentions.is_empty()
+}
+
+/// Resolve default `expect_reply` flag when caller omits it.
+pub fn resolve_expect_reply_flag(
+    author_role: AuthorRole,
+    kind: PostKind,
+    is_reply: bool,
+    explicit_expect: Option<bool>,
+) -> bool {
+    if explicit_expect is .Some(flag) {
+        return flag
+    }
+    if is_reply {
+        return false
+    }
+    match author_role {
+        .Worker => match kind {
+            .Question | .Blocker => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 pub enum BoardRecipient {
     Leader { mission_id: str },
     Worker { slice_id: str, attempt_id: str, project_id: str, paths: Vec<str> },
@@ -106,6 +153,14 @@ pub struct BoardNoticeItem {
     pub paths: Vec<str>,
     pub has_details: bool,
     @std.Json(omit_empty)
+    pub truncated: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub thread_id: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub in_reply_to: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub expect_reply: Option<bool> = .None,
+    @std.Json(omit_empty)
     pub graph_impact: Option<str> = .None,
 }
 
@@ -116,18 +171,23 @@ pub struct BoardNoticeEnvelope {
     @std.Json(omit_empty)
     pub more_ids: Option<Vec<u64>> = .None,
     @std.Json(omit_empty)
+    pub waiting_on: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
+    pub owed_replies: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
     pub hint: Option<str> = .None,
 }
 
-/// Validate mention tokens against strict role & graph authority rules.
-/// Workers cannot broadcast (`*`) and can only mention `leader` or direct
-/// graph neighbors (`direct_upstream` U `direct_downstream`).
-pub fn validate_mentions(
+/// Validate and normalize mention tokens against strict role & graph authority rules.
+/// Accepts bare slice IDs (e.g. `"web"` -> `"slice:web"`) when matching a known
+/// non-retired slice node. Workers cannot broadcast (`*`) and can only mention
+/// `leader` or direct graph neighbors (`direct_upstream` U `direct_downstream`).
+pub fn validate_and_normalize_mentions(
     author_role: AuthorRole,
     author_slice: Option<str>,
     mentions: Vec<str>,
     graph: host_blood.missions.delivery.SliceGraph,
-) -> Result<(), str> {
+) -> Result<Vec<str>, str> {
     if mentions.len() > 16u64 { return .Err("invalid_mention".clone()) }
     let seen = Set.new<str>()
     let direct_neighbors = Set.new<str>()
@@ -140,27 +200,54 @@ pub fn validate_mentions(
             let _ = direct_neighbors.insert(down.clone())
         }
     }
-    for token in mentions.view_of() {
-        if token.is_empty() || token.len() > 96u64 || !seen.insert(token.clone()) {
+    let normalized: Vec<str> = []
+    for raw in mentions.view_of() {
+        let token = raw.trim()
+        if token.is_empty() || token.len() > 96u64 {
             return .Err("invalid_mention".clone())
         }
         if token == "*" {
             if !(author_role is .Leader) { return .Err("forbidden_mention".clone()) }
+            if !seen.insert("*".clone()) { return .Err("invalid_mention".clone()) }
+            normalized.push("*".clone())
             continue
         }
-        if token == "leader" { continue }
-        if !token.starts_with("slice:") { return .Err("invalid_mention".clone()) }
-        let target = token[6u64..token.len()].clone()
+        if token == "leader" {
+            if !seen.insert("leader".clone()) { return .Err("invalid_mention".clone()) }
+            normalized.push("leader".clone())
+            continue
+        }
+        let target = if token.starts_with("slice:") {
+            token[6u64..token.len()].clone()
+        } else {
+            token.clone()
+        }
         if target.is_empty() { return .Err("invalid_mention".clone()) }
         let .Some(target_node) = graph.nodes.lookup(target.clone()) else {
             return .Err("invalid_mention".clone())
         }
         if target_node.retired { return .Err("invalid_mention".clone()) }
-        if author_role is .Worker && !direct_neighbors.contains(target) {
+        if author_role is .Worker && !direct_neighbors.contains(target.clone()) {
             return .Err("forbidden_mention".clone())
         }
+        let canonical = "slice:${target}"
+        if !seen.insert(canonical.clone()) { return .Err("invalid_mention".clone()) }
+        normalized.push(canonical)
     }
-    .Ok(())
+    .Ok(normalized)
+}
+
+/// Backwards-compatible mention check wrapper.
+pub fn validate_mentions(
+    author_role: AuthorRole,
+    author_slice: Option<str>,
+    mentions: Vec<str>,
+    graph: host_blood.missions.delivery.SliceGraph,
+) -> Result<(), str> {
+    match validate_and_normalize_mentions(author_role, author_slice, mentions, graph) {
+        .Ok(_) => .Ok(()),
+        .Err(code) => .Err(code),
+    }
 }
 
 /// Return true when `path` equals `prefix` or lies under `prefix/`.
@@ -277,6 +364,31 @@ pub fn format_blast_radius(impact: GraphImpact) -> Option<str> {
     .Some("blocks [${blocked_str}] (running unaffected: [${unaffected_str}])")
 }
 
+/// Truncate an item's summary safely for wake/notice envelopes so a large
+/// stored summary can never blow past `TEXT_LIMIT = 8192`.
+pub fn clamp_notice_item(item: BoardNoticeItem) -> BoardNoticeItem {
+    if item.summary.len() <= BOARD_WAKE_SUMMARY_MAX {
+        return item.clone()
+    }
+    let clipped = utf8_bounded_prefix(item.summary.clone(), BOARD_WAKE_SUMMARY_MAX)
+    BoardNoticeItem {
+        seq: item.seq,
+        from: item.from.clone(),
+        kind: item.kind.clone(),
+        authoritative: item.authoritative,
+        attempt_status: item.attempt_status.clone(),
+        title: utf8_bounded_prefix(item.title.clone(), 240u64),
+        summary: "${clipped}...",
+        paths: item.paths.clone(),
+        has_details: true,
+        truncated: .Some(true),
+        thread_id: item.thread_id,
+        in_reply_to: item.in_reply_to,
+        expect_reply: item.expect_reply,
+        graph_impact: item.graph_impact.clone(),
+    }
+}
+
 /// Format a board notice using strict JSON encoding inside a fixed Host header
 /// so untrusted Worker text can never close XML tags or forge Leader authority.
 pub fn format_board_notice(
@@ -284,11 +396,35 @@ pub fn format_board_notice(
     items: Vec<BoardNoticeItem>,
     more_ids: Vec<u64>,
 ) -> str {
+    format_board_notice_with_reminders(header_kind, items, more_ids, [], [])
+}
+
+pub fn format_board_notice_with_reminders(
+    header_kind: str,
+    items: Vec<BoardNoticeItem>,
+    more_ids: Vec<u64>,
+    waiting_on: Vec<str>,
+    owed_replies: Vec<str>,
+) -> str {
+    let clamped: Vec<BoardNoticeItem> = []
+    let any_truncated = false
+    for item in items.view_of() {
+        let c = clamp_notice_item(item.clone())
+        if c.truncated == .Some(true) { any_truncated = true }
+        clamped.push(c)
+    }
+    let hint: Option<str> = if !more_ids.is_empty() || any_truncated {
+        .Some("call board.read({ ids: [...] }) to inspect overflow or full details".clone())
+    } else {
+        .None
+    }
     let envelope = BoardNoticeEnvelope {
         kind: header_kind.clone(),
-        posts: items.clone(),
+        posts: clamped,
         more_ids: if more_ids.is_empty() { .None } else { .Some(more_ids.clone()) },
-        hint: if more_ids.is_empty() { .None } else { .Some("call board.read with ids to inspect overflow or full details".clone()) },
+        waiting_on: if waiting_on.is_empty() { .None } else { .Some(waiting_on.clone()) },
+        owed_replies: if owed_replies.is_empty() { .None } else { .Some(owed_replies.clone()) },
+        hint,
     }
     let encoded = std.json.encode(envelope)
         .replace("</", "<\\/")

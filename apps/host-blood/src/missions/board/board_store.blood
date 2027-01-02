@@ -1,9 +1,10 @@
 namespace host_blood.missions.board
 
 // Durable Mission Board storage (`board_posts`, `board_cursors`,
-// `board_steers`). Completely disjoint from `blood_graph_chat_messages` so
-// board steers can never park Workers, block `worker.complete`, or leak into
-// human chat transcripts.
+// `board_steers`, `board_requests`). Completely disjoint from
+// `blood_graph_chat_messages` so board chatter never leaks into human chat
+// transcripts while still supporting threaded replies, passive/active wake,
+// and guaranteed request settlement (reply / receipt / failure).
 
 pub const BOARD_SCHEMA: str = """
 CREATE TABLE IF NOT EXISTS board_posts (
@@ -26,10 +27,18 @@ CREATE TABLE IF NOT EXISTS board_posts (
     details            TEXT NOT NULL DEFAULT '',
     request_id         TEXT NOT NULL,
     created_ms         INTEGER NOT NULL,
+    thread_id          INTEGER,
+    in_reply_to        INTEGER,
+    expect_reply       INTEGER NOT NULL DEFAULT 0 CHECK(expect_reply IN (0,1)),
+    wake               INTEGER NOT NULL DEFAULT 0 CHECK(wake IN (0,1)),
     UNIQUE(build_id, request_id)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS board_posts_build_seq
     ON board_posts(build_id, seq);
+CREATE INDEX IF NOT EXISTS board_posts_thread
+    ON board_posts(build_id, thread_id, seq);
+CREATE INDEX IF NOT EXISTS board_posts_kind_seq
+    ON board_posts(build_id, kind, seq);
 CREATE TABLE IF NOT EXISTS board_cursors (
     build_id      TEXT NOT NULL,
     reader_kind   TEXT NOT NULL CHECK(reader_kind IN ('leader','attempt')),
@@ -44,32 +53,58 @@ CREATE TABLE IF NOT EXISTS board_steers (
     build_id     TEXT NOT NULL,
     attempt_id   TEXT NOT NULL,
     generation   INTEGER NOT NULL CHECK(generation >= 0),
-    max_post_seq INTEGER NOT NULL,
+    steer_kind   TEXT NOT NULL DEFAULT 'post' CHECK(steer_kind IN ('post','receipt','failure')),
+    dedupe_key   TEXT NOT NULL,
+    max_post_seq INTEGER NOT NULL DEFAULT 0,
     payload      TEXT NOT NULL,
     state        TEXT NOT NULL CHECK(state IN ('queued','delivered','dropped')),
     created_ms   INTEGER NOT NULL,
     delivered_ms INTEGER,
-    UNIQUE(attempt_id, max_post_seq)
+    UNIQUE(attempt_id, dedupe_key)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS board_steers_pending
     ON board_steers(attempt_id, state, seq);
+CREATE TABLE IF NOT EXISTS board_requests (
+    request_seq       INTEGER NOT NULL,
+    build_id          TEXT NOT NULL,
+    asker_role        TEXT NOT NULL CHECK(asker_role IN ('leader','worker')),
+    asker_id          TEXT NOT NULL,
+    asker_slice_id    TEXT,
+    target_role       TEXT NOT NULL CHECK(target_role IN ('leader','worker')),
+    target_id         TEXT NOT NULL,
+    target_attempt_id TEXT,
+    delivered_turn_id TEXT,
+    wake_retry_count  INTEGER NOT NULL DEFAULT 0 CHECK(wake_retry_count >= 0),
+    state             TEXT NOT NULL CHECK(state IN ('open','replied','receipt','failed')),
+    answer_seq        INTEGER,
+    reason            TEXT,
+    created_ms        INTEGER NOT NULL,
+    settled_ms        INTEGER,
+    PRIMARY KEY(request_seq, target_role, target_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS board_requests_open_target
+    ON board_requests(build_id, target_role, target_id, state);
+CREATE INDEX IF NOT EXISTS board_requests_open_asker
+    ON board_requests(build_id, asker_role, asker_id, state);
 """
 
-pub const BOARD_TITLE_MAX: u64 = 120u64
-pub const BOARD_SUMMARY_MAX: u64 = 400u64
-pub const BOARD_DETAILS_MAX: u64 = 8192u64
+pub const BOARD_TITLE_MAX: u64 = 240u64
+pub const BOARD_SUMMARY_MAX: u64 = 4096u64
+pub const BOARD_DETAILS_MAX: u64 = 49152u64
 pub const BOARD_MAX_PATHS: u64 = 16u64
-pub const BOARD_MAX_POSTS_PER_ATTEMPT: u64 = 32u64
-pub const BOARD_MAX_POSTS_PER_BUILD: u64 = 256u64
+pub const BOARD_MAX_POSTS_PER_ATTEMPT: u64 = 512u64
+pub const BOARD_MAX_POSTS_PER_BUILD: u64 = 4096u64
 pub const BOARD_MAX_COMPLETE_NOTES: u64 = 4u64
 pub const BOARD_INLINE_MAX_POSTS: u64 = 3u64
 pub const BOARD_DIGEST_MAX_POSTS: u64 = 8u64
 pub const BOARD_DIGEST_MAX_BYTES: u64 = 2400u64
+pub const BOARD_WAKE_MAX_RETRIES: u64 = 2u64
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct BoardPostArgs {
-    pub request_id: str,
+    @std.Json(omit_empty)
+    pub request_id: Option<str> = .None,
     pub kind: str,
     pub title: str,
     pub summary: str,
@@ -79,6 +114,14 @@ pub struct BoardPostArgs {
     pub paths: Option<Vec<str>> = .None,
     @std.Json(omit_empty)
     pub mentions: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
+    pub thread_id: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub in_reply_to: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub expect_reply: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub wake: Option<bool> = .None,
 }
 
 @derive(std.Json)
@@ -101,9 +144,17 @@ pub struct BoardReadArgs {
     @std.Json(omit_empty)
     pub kind: Option<str> = .None,
     @std.Json(omit_empty)
+    pub kinds: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
+    pub thread_id: Option<u64> = .None,
+    @std.Json(omit_empty)
     pub path_prefix: Option<str> = .None,
     @std.Json(omit_empty)
     pub slice_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub unread_only: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub mark_read: Option<bool> = .None,
     @std.Json(omit_empty)
     pub limit: Option<u64> = .None,
 }
@@ -117,11 +168,28 @@ pub struct BoardAuthor {
     pub generation: u64,
 }
 
+pub struct BoardReader {
+    pub kind: str,
+    pub id: str,
+}
+
 @derive(std.Json)
 pub struct BoardPostResult {
     pub seq: u64,
     pub urgent: bool,
     pub replayed: bool,
+    @std.Json(omit_empty)
+    pub thread_id: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub wake: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub awaiting_reply: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub live_targets: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
+    pub queued_mentions: Option<Vec<str>> = .None,
+    @std.Json(omit_empty)
+    pub hint: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -144,6 +212,14 @@ pub struct BoardPostView {
     pub summary: str,
     @std.Json(omit_empty)
     pub details: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub thread_id: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub in_reply_to: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub expect_reply: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub wake: Option<bool> = .None,
     pub created_ms: u64,
 }
 
@@ -172,6 +248,19 @@ priv struct BoardPostRow {
     pub details: str,
     pub request_id: str,
     pub created_ms: i64,
+    pub thread_id: Option<i64>,
+    pub in_reply_to: Option<i64>,
+    pub expect_reply: i64,
+    pub wake: i64,
+}
+
+@derive(sql.Row)
+priv struct BoardPostParentRow {
+    pub seq: i64,
+    pub author_role: str,
+    pub slice_id: Option<str>,
+    pub attempt_id: Option<str>,
+    pub thread_id: Option<i64>,
 }
 
 @derive(sql.Row)
@@ -202,7 +291,35 @@ priv struct BoardSteerRow {
 priv struct BoardTargetAttemptRow {
     pub slice_id: str,
     pub attempt_id: str,
+    pub state: str,
+    pub error_code: Option<str>,
     pub generation: i64,
+    pub requeued: i64,
+    pub intent: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct BoardOpenRequestRow {
+    pub request_seq: i64,
+    pub asker_role: str,
+    pub asker_id: str,
+    pub asker_slice_id: Option<str>,
+    pub target_role: str,
+    pub target_id: str,
+    pub target_attempt_id: Option<str>,
+    pub delivered_turn_id: Option<str>,
+    pub wake_retry_count: i64,
+}
+
+@derive(sql.Row)
+priv struct BoardUnreadKindRow {
+    pub kind: str,
+    pub cnt: i64,
+}
+
+@derive(sql.Row)
+priv struct BoardTeamPathRow {
+    pub payload: Option<str>,
 }
 
 pub struct TakenBoardSteer {
@@ -218,8 +335,60 @@ priv fn bs_table_exists(tx: sql.Tx, name: str) -> bool needs { sql.Db } fails { 
     found is .Some(_)
 }
 
+priv fn bs_column_exists(tx: sql.Tx, table: str, column: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let rows = host_blood.db.sql_rows_tx(tx, "PRAGMA table_info(${table})", [])?
+    for i in 0u64..rows.len() {
+        if host_blood.db.sql_opt_text_at(rows, i, 1u64) == .Some(column.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Idempotently install or upgrade `board_posts`, `board_cursors`,
+/// `board_steers`, and `board_requests` from either a fresh DB or `0002`.
 pub fn ensure_board_schema_tx(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
     let _ = host_blood.db.sql_exec_script_tx(tx, BOARD_SCHEMA)?
+    if !bs_column_exists(tx, "board_posts", "thread_id")? {
+        let _ = tx.exec(sql"ALTER TABLE board_posts ADD COLUMN thread_id INTEGER")?
+    }
+    if !bs_column_exists(tx, "board_posts", "in_reply_to")? {
+        let _ = tx.exec(sql"ALTER TABLE board_posts ADD COLUMN in_reply_to INTEGER")?
+    }
+    if !bs_column_exists(tx, "board_posts", "expect_reply")? {
+        let _ = tx.exec(sql"ALTER TABLE board_posts ADD COLUMN expect_reply INTEGER NOT NULL DEFAULT 0 CHECK(expect_reply IN (0,1))")?
+    }
+    if !bs_column_exists(tx, "board_posts", "wake")? {
+        let _ = tx.exec(sql"ALTER TABLE board_posts ADD COLUMN wake INTEGER NOT NULL DEFAULT 0 CHECK(wake IN (0,1))")?
+    }
+    let _ = tx.exec(sql"CREATE INDEX IF NOT EXISTS board_posts_thread ON board_posts(build_id, thread_id, seq)")?
+    let _ = tx.exec(sql"CREATE INDEX IF NOT EXISTS board_posts_kind_seq ON board_posts(build_id, kind, seq)")?
+    if !bs_column_exists(tx, "board_steers", "dedupe_key")? {
+        let _ = host_blood.db.sql_exec_script_tx(tx, """
+            CREATE TABLE board_steers_v2 (
+                seq          INTEGER PRIMARY KEY,
+                build_id     TEXT NOT NULL,
+                attempt_id   TEXT NOT NULL,
+                generation   INTEGER NOT NULL CHECK(generation >= 0),
+                steer_kind   TEXT NOT NULL DEFAULT 'post' CHECK(steer_kind IN ('post','receipt','failure')),
+                dedupe_key   TEXT NOT NULL,
+                max_post_seq INTEGER NOT NULL DEFAULT 0,
+                payload      TEXT NOT NULL,
+                state        TEXT NOT NULL CHECK(state IN ('queued','delivered','dropped')),
+                created_ms   INTEGER NOT NULL,
+                delivered_ms INTEGER,
+                UNIQUE(attempt_id, dedupe_key)
+            ) STRICT;
+            INSERT OR IGNORE INTO board_steers_v2(
+                seq,build_id,attempt_id,generation,steer_kind,dedupe_key,max_post_seq,payload,state,created_ms,delivered_ms)
+            SELECT seq,build_id,attempt_id,generation,'post','post:' || max_post_seq,max_post_seq,payload,state,created_ms,delivered_ms
+            FROM board_steers;
+            DROP TABLE board_steers;
+            ALTER TABLE board_steers_v2 RENAME TO board_steers;
+            CREATE INDEX IF NOT EXISTS board_steers_pending
+                ON board_steers(attempt_id, state, seq);
+        """)?
+    }
 }
 
 priv fn bs_valid_uuid_v4(value: str) -> bool {
@@ -253,6 +422,35 @@ priv fn bs_valid_paths(paths: Vec<str>) -> bool {
         }
     }
     true
+}
+
+priv fn bs_opt_u64(value: Option<i64>) -> Option<u64> {
+    match value {
+        .Some(v) if v >= 0i64 => .Some(v.to_u64()),
+        _ => .None,
+    }
+}
+
+priv fn bs_opt_i64(value: Option<u64>) -> Option<i64> {
+    match value {
+        .Some(v) => .Some(v.to_i64()),
+        .None => .None,
+    }
+}
+
+priv fn bs_sql_opt_i64(value: Option<u64>) -> sql.Val {
+    match value {
+        .Some(v) => sql.int(v.to_i64()),
+        .None => sql.Val.Null,
+    }
+}
+
+priv fn bs_is_parked_attempt_tx(tx: sql.Tx, attempt_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "blood_graph_chat_parked")? { return false }
+    let hit = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM blood_graph_chat_parked WHERE attempt_id=${attempt_id} AND closing=0 LIMIT 1",
+    )?
+    hit is .Some(_)
 }
 
 pub fn attempt_status_tx(
@@ -297,6 +495,9 @@ pub fn attempt_status_tx(
         )?
         if int_hit is .Some(_) { return "integrated".clone() }
     }
+    if bs_is_parked_attempt_tx(tx, aid.clone())? {
+        return "parked".clone()
+    }
     if bs_table_exists(tx, "blood_multi_attempts")? {
         let att = tx.query_opt<BoardAttemptStatusRow>(
             sql"SELECT state AS state FROM blood_multi_attempts WHERE attempt_id=${aid} LIMIT 1",
@@ -312,12 +513,14 @@ pub fn validate_board_post_args(
     args: BoardPostArgs,
     allow_reserved_request_id: bool,
 ) -> Result<PostKind, str> {
-    if !allow_reserved_request_id {
-        if args.request_id.starts_with("note:") || args.request_id.starts_with("complete:") {
-            return .Err("reserved_request_id".clone())
-        }
-        if !bs_valid_uuid_v4(args.request_id.clone()) {
-            return .Err("invalid_request".clone())
+    if args.request_id.clone() is .Some(req_id) {
+        if !allow_reserved_request_id {
+            if req_id.starts_with("note:") || req_id.starts_with("complete:") {
+                return .Err("reserved_request_id".clone())
+            }
+            if !bs_valid_uuid_v4(req_id) {
+                return .Err("invalid_request".clone())
+            }
         }
     }
     let .Some(kind) = parse_post_kind(args.kind.clone()) else {
@@ -368,6 +571,426 @@ pub fn validate_complete_board_notes(notes: Vec<BoardNoteInput>) -> Result<(), s
     .Ok(())
 }
 
+priv fn bs_author_id(author: BoardAuthor) -> str {
+    match author.role {
+        .Leader => author.mission_id.clone(),
+        .Worker => author.attempt_id.clone() ?? author.slice_id.clone() ?? "unknown".clone(),
+        .Host => "host".clone(),
+    }
+}
+
+priv fn bs_load_slice_targets_tx(
+    tx: sql.Tx,
+    build_id: str,
+) -> Vec<BoardTargetAttemptRow> needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "blood_multi_slices")? { return [] }
+    if bs_table_exists(tx, "blood_multi_worker_control")? {
+        tx.query_as<BoardTargetAttemptRow>(
+            sql"SELECT s.slice_id AS slice_id, s.attempt_id AS attempt_id,
+                       s.state AS state, s.error_code AS error_code,
+                       coalesce(c.generation, 0) AS generation,
+                       coalesce(c.requeued, 0) AS requeued,
+                       c.intent AS intent
+                FROM blood_multi_slices s
+                LEFT JOIN blood_multi_worker_control c ON c.attempt_id=s.attempt_id
+                WHERE s.build_id=${build_id}
+                  AND s.attempt_id IS NOT NULL
+                  AND coalesce(s.error_code,'') != 'slice_retired'",
+        )?
+    } else {
+        tx.query_as<BoardTargetAttemptRow>(
+            sql"SELECT s.slice_id AS slice_id, s.attempt_id AS attempt_id,
+                       s.state AS state, s.error_code AS error_code,
+                       0 AS generation, 0 AS requeued, NULL AS intent
+                FROM blood_multi_slices s
+                WHERE s.build_id=${build_id}
+                  AND s.attempt_id IS NOT NULL
+                  AND coalesce(s.error_code,'') != 'slice_retired'",
+        )?
+    }
+}
+
+/// Bump queued `board_steers` generation when a parked attempt wakes `G -> G+1`.
+pub fn bump_board_steers_generation_tx(
+    tx: sql.Tx,
+    build_id: str,
+    attempt_id: str,
+    old_generation: u64,
+    new_generation: u64,
+) needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "board_steers")? { return }
+    let _ = tx.exec(
+        sql"UPDATE board_steers
+            SET generation=${new_generation.to_i64()}
+            WHERE build_id=${build_id} AND attempt_id=${attempt_id}
+              AND state='queued' AND generation<=${old_generation.to_i64()}",
+    )?
+}
+
+/// Return true if a queued `board_steers` row exists for this attempt & generation.
+pub fn has_queued_board_steer_tx(
+    tx: sql.Tx,
+    build_id: str,
+    attempt_id: str,
+    generation: u64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "board_steers")? { return false }
+    let hit = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM board_steers
+            WHERE build_id=${build_id} AND attempt_id=${attempt_id}
+              AND generation=${generation.to_i64()} AND state='queued' LIMIT 1",
+    )?
+    hit is .Some(_)
+}
+
+/// Return true if this Worker attempt currently has an open outbound `expect_reply`.
+pub fn has_open_outbound_request_tx(
+    tx: sql.Tx,
+    build_id: str,
+    asker_role: str,
+    asker_id: str,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "board_requests")? { return false }
+    let hit = tx.scalar_opt<i64>(
+        sql"SELECT 1 FROM board_requests
+            WHERE build_id=${build_id} AND asker_role=${asker_role}
+              AND asker_id=${asker_id} AND state='open' LIMIT 1",
+    )?
+    hit is .Some(_)
+}
+
+/// Stamp `delivered_turn_id` on open requests targeting `leader` up to `max_seq`
+/// so `store_finish` only sends receipts for requests the turn actually saw.
+pub fn stamp_delivered_leader_requests_tx(
+    tx: sql.Tx,
+    build_id: str,
+    mission_id: str,
+    turn_id: str,
+    seqs: Vec<u64>,
+) needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "board_requests")? || seqs.is_empty() { return }
+    for seq in seqs.view_of() {
+        let _ = tx.exec(
+            sql"UPDATE board_requests
+                SET delivered_turn_id=${turn_id.clone()}
+                WHERE build_id=${build_id.clone()} AND request_seq=${seq.to_i64()}
+                  AND target_role='leader' AND target_id=${mission_id.clone()}
+                  AND state='open'",
+        )?
+    }
+}
+
+/// Collect human-readable `waiting_on` and `owed_replies` reminders for prompts.
+pub fn open_request_reminders_tx(
+    tx: sql.Tx,
+    build_id: str,
+    role: str,
+    reader_id: str,
+    slice_id: Option<str>,
+) -> (Vec<str>, Vec<str>) needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "board_requests")? { return ([], []) }
+    let waiting: Vec<str> = []
+    let out_rows = tx.query_as<BoardOpenRequestRow>(
+        sql"SELECT request_seq, asker_role, asker_id, asker_slice_id, target_role, target_id,
+                   target_attempt_id, delivered_turn_id, wake_retry_count
+            FROM board_requests
+            WHERE build_id=${build_id.clone()} AND asker_role=${role.clone()}
+              AND asker_id=${reader_id.clone()} AND state='open'
+            ORDER BY request_seq ASC LIMIT 16",
+    )?
+    for r in out_rows.view_of() {
+        let who = if r.target_role == "leader" { "leader" } else { "slice:${r.target_id}" }
+        waiting.push("[#${r.request_seq}] ${who}")
+    }
+    let owed: Vec<str> = []
+    let target_id = if role == "leader" { reader_id } else { slice_id ?? reader_id }
+    let in_rows = tx.query_as<BoardOpenRequestRow>(
+        sql"SELECT request_seq, asker_role, asker_id, asker_slice_id, target_role, target_id,
+                   target_attempt_id, delivered_turn_id, wake_retry_count
+            FROM board_requests
+            WHERE build_id=${build_id} AND target_role=${role}
+              AND target_id=${target_id} AND state='open'
+            ORDER BY request_seq ASC LIMIT 16",
+    )?
+    for r in in_rows.view_of() {
+        let who = if r.asker_role == "leader" {
+            "leader"
+        } else {
+            "worker:${r.asker_slice_id.clone() ?? "unknown"}"
+        }
+        owed.push("[#${r.request_seq}] ${who} (reply with in_reply_to=${r.request_seq})")
+    }
+    (waiting, owed)
+}
+
+/// Queue a single steer row (post, receipt, or failure) for a live, parked, or
+/// already-requeued attempt. When parked (`interrupted/host_interrupted` with
+/// `closing=0`), wakes the attempt atomically and bumps queued steers `G -> G+1`.
+priv fn bs_enqueue_one_steer_tx(
+    tx: sql.Tx,
+    build_id: str,
+    target: BoardTargetAttemptRow,
+    steer_kind: str,
+    dedupe_key: str,
+    max_post_seq: u64,
+    payload: str,
+    ts_ms: u64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    if target.intent is .Some(_) { return false }
+    let eff_gen: Option<u64> = if target.state == "running" {
+        .Some(target.generation.to_u64())
+    } else if target.state == "queued" && target.requeued == 1i64 {
+        .Some(target.generation.to_u64())
+    } else if target.state == "interrupted" && target.error_code == .Some("host_interrupted")
+        && bs_is_parked_attempt_tx(tx, target.attempt_id.clone())?
+    {
+        let mission_id_opt = tx.scalar_opt<str>(
+            sql"SELECT mission_id FROM blood_multi_builds WHERE build_id=${build_id.clone()} LIMIT 1",
+        )?
+        match mission_id_opt {
+            .Some(mid) => match host_blood.missions.workers.wake_parked_attempt_for_board_tx(
+                tx,
+                host_blood.missions.workers.GraphChatOwner {
+                    mission: mid,
+                    build: build_id.clone(),
+                    slice: target.slice_id.clone(),
+                    attempt: target.attempt_id.clone(),
+                    generation: target.generation.to_u64(),
+                },
+                ts_ms,
+            )? {
+                .Some(next_gen) => {
+                    bump_board_steers_generation_tx(
+                        tx, build_id.clone(), target.attempt_id.clone(),
+                        target.generation.to_u64(), next_gen,
+                    )?
+                    .Some(next_gen)
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let .Some(gen) = eff_gen else { return false }
+    let _ = tx.exec(
+        sql"INSERT OR IGNORE INTO board_steers(
+                build_id,attempt_id,generation,steer_kind,dedupe_key,max_post_seq,payload,state,created_ms,delivered_ms)
+            VALUES(${build_id},${target.attempt_id},${gen.to_i64()},${steer_kind},
+                ${dedupe_key},${max_post_seq.to_i64()},${payload},'queued',${ts_ms.to_i64()},NULL)",
+    )?
+    true
+}
+
+priv fn bs_enqueue_request_settlement_notice_tx(
+    tx: sql.Tx,
+    build_id: str,
+    req: BoardOpenRequestRow,
+    kind: str,
+    title: str,
+    summary: str,
+    ts_ms: u64,
+) needs { sql.Db } fails { sql.Error } {
+    if req.asker_role != "worker" { return }
+    let targets = bs_load_slice_targets_tx(tx, build_id.clone())?
+    let from_label = if req.target_role == "leader" { "leader" } else { "worker:${req.target_id}" }
+    for t in targets.view_of() {
+        if t.attempt_id != req.asker_id { continue }
+        let payload = format_board_notice(
+            "board_${kind}",
+            [BoardNoticeItem {
+                seq: req.request_seq.to_u64(),
+                from: from_label,
+                kind: kind.clone(),
+                authoritative: req.target_role == "leader",
+                attempt_status: if req.target_role == "leader" { "not_applicable" } else { "unknown" },
+                title: title.clone(),
+                summary: summary.clone(),
+                paths: [],
+                has_details: false,
+                thread_id: .Some(req.request_seq.to_u64()),
+                in_reply_to: .Some(req.request_seq.to_u64()),
+                expect_reply: .Some(false),
+            }],
+            [],
+        )
+        let key = "req:${req.request_seq}:${req.target_role}:${req.target_id}:${kind}"
+        let _ = bs_enqueue_one_steer_tx(
+            tx, build_id.clone(), t, kind, key, 0u64, payload, ts_ms,
+        )?
+        break
+    }
+}
+
+/// Settle open requests that `responder` actually saw in `turn_id` without
+/// replying — ONLY if `responder` is not currently waiting on any outbound request.
+pub fn settle_open_requests_receipt_tx(
+    tx: sql.Tx,
+    build_id: str,
+    responder_role: str,
+    responder_id: str,
+    responder_slice_id: Option<str>,
+    turn_id: Option<str>,
+    ts_ms: u64,
+) needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "board_requests")? { return }
+    let asker_key = if responder_role == "leader" { responder_id.clone() } else { responder_id.clone() }
+    if has_open_outbound_request_tx(tx, build_id.clone(), responder_role.clone(), asker_key)? {
+        return
+    }
+    let target_id = if responder_role == "leader" { responder_id } else { responder_slice_id ?? responder_id }
+    let rows = match turn_id {
+        .Some(tid) => tx.query_as<BoardOpenRequestRow>(
+            sql"SELECT request_seq, asker_role, asker_id, asker_slice_id, target_role, target_id,
+                       target_attempt_id, delivered_turn_id, wake_retry_count
+                FROM board_requests
+                WHERE build_id=${build_id.clone()} AND target_role=${responder_role.clone()}
+                  AND target_id=${target_id.clone()} AND state='open'
+                  AND delivered_turn_id=${tid}",
+        )?,
+        .None => tx.query_as<BoardOpenRequestRow>(
+            sql"SELECT request_seq, asker_role, asker_id, asker_slice_id, target_role, target_id,
+                       target_attempt_id, delivered_turn_id, wake_retry_count
+                FROM board_requests
+                WHERE build_id=${build_id.clone()} AND target_role=${responder_role.clone()}
+                  AND target_id=${target_id.clone()} AND state='open'",
+        )?,
+    }
+    for req in rows.view_of() {
+        let updated = tx.exec(
+            sql"UPDATE board_requests
+                SET state='receipt', reason='ended_without_reply', settled_ms=${ts_ms.to_i64()}
+                WHERE request_seq=${req.request_seq} AND target_role=${req.target_role}
+                  AND target_id=${req.target_id} AND state='open'",
+        )?
+        if updated != 1i64 { continue }
+        bs_enqueue_request_settlement_notice_tx(
+            tx, build_id.clone(), req.clone(), "receipt",
+            "No reply to request #${req.request_seq}",
+            "${responder_role} ended its turn without replying to your request #${req.request_seq}. Proceed with your best safe judgement or escalate again if strictly blocked.",
+            ts_ms,
+        )?
+    }
+}
+
+/// Settle open requests owed BY a failed/retired/fenced responder so waiting askers wake immediately.
+pub fn settle_open_requests_failed_tx(
+    tx: sql.Tx,
+    build_id: str,
+    target_role: str,
+    target_id: str,
+    reason: str,
+    ts_ms: u64,
+) needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "board_requests")? { return }
+    let rows = tx.query_as<BoardOpenRequestRow>(
+        sql"SELECT request_seq, asker_role, asker_id, asker_slice_id, target_role, target_id,
+                   target_attempt_id, delivered_turn_id, wake_retry_count
+            FROM board_requests
+            WHERE build_id=${build_id.clone()} AND target_role=${target_role.clone()}
+              AND target_id=${target_id.clone()} AND state='open'",
+    )?
+    for req in rows.view_of() {
+        let updated = tx.exec(
+            sql"UPDATE board_requests
+                SET state='failed', reason=${reason.clone()}, settled_ms=${ts_ms.to_i64()}
+                WHERE request_seq=${req.request_seq} AND target_role=${req.target_role}
+                  AND target_id=${req.target_id} AND state='open'",
+        )?
+        if updated != 1i64 { continue }
+        bs_enqueue_request_settlement_notice_tx(
+            tx, build_id.clone(), req.clone(), "failure",
+            "Request #${req.request_seq} failed",
+            "Your request #${req.request_seq} to ${target_role} could not be answered (${reason}).",
+            ts_ms,
+        )?
+    }
+}
+
+/// Close open outbound requests opened by an attempt when that attempt finishes (`worker.complete`) or dies.
+pub fn close_asker_requests_tx(
+    tx: sql.Tx,
+    build_id: str,
+    asker_role: str,
+    asker_id: str,
+    reason: str,
+    ts_ms: u64,
+) needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "board_requests")? { return }
+    let _ = tx.exec(
+        sql"UPDATE board_requests
+            SET state='receipt', reason=${reason}, settled_ms=${ts_ms.to_i64()}
+            WHERE build_id=${build_id} AND asker_role=${asker_role}
+              AND asker_id=${asker_id} AND state='open'",
+    )?
+}
+
+/// Settle matching open `board_requests` when `leader.worker.message` sends a reply to a slice.
+pub fn settle_leader_direct_message_requests_tx(
+    tx: sql.Tx,
+    build_id: str,
+    slice_id: str,
+    ts_ms: u64,
+) needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "board_requests")? { return }
+    let _ = tx.exec(
+        sql"UPDATE board_requests
+            SET state='replied', reason='leader_worker_message', settled_ms=${ts_ms.to_i64()}
+            WHERE build_id=${build_id} AND asker_role='worker' AND asker_slice_id=${slice_id}
+              AND target_role='leader' AND state='open'",
+    )?
+}
+
+/// Increment `wake_retry_count` on open Leader requests seen by a failed `board_wake` turn.
+/// Returns `true` if retries are still remaining; settles `failed` for any that hit the cap.
+pub fn record_leader_wake_failure_tx(
+    tx: sql.Tx,
+    build_id: str,
+    mission_id: str,
+    post_seqs: Vec<u64>,
+    reason: str,
+    ts_ms: u64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "board_requests")? { return true }
+    let should_retry = false
+    for seq in post_seqs.view_of() {
+        let row = tx.query_opt<BoardOpenRequestRow>(
+            sql"SELECT request_seq, asker_role, asker_id, asker_slice_id, target_role, target_id,
+                       target_attempt_id, delivered_turn_id, wake_retry_count
+                FROM board_requests
+                WHERE build_id=${build_id.clone()} AND request_seq=${seq.to_i64()}
+                  AND target_role='leader' AND target_id=${mission_id.clone()} AND state='open'",
+        )?
+        let .Some(req) = row else { continue }
+        let next_retry = req.wake_retry_count.to_u64() + 1u64
+        if next_retry >= BOARD_WAKE_MAX_RETRIES {
+            let _ = tx.exec(
+                sql"UPDATE board_requests
+                    SET wake_retry_count=${next_retry.to_i64()}, state='failed',
+                        reason=${reason.clone()}, settled_ms=${ts_ms.to_i64()}
+                    WHERE request_seq=${req.request_seq} AND target_role='leader'
+                      AND target_id=${req.target_id} AND state='open'",
+            )?
+            bs_enqueue_request_settlement_notice_tx(
+                tx, build_id.clone(), req, "failure",
+                "Leader wake failed for request #${seq}",
+                "Leader wake failed after ${next_retry} attempts (${reason}).",
+                ts_ms,
+            )?
+        } else {
+            let _ = tx.exec(
+                sql"UPDATE board_requests
+                    SET wake_retry_count=${next_retry.to_i64()}, delivered_turn_id=NULL
+                    WHERE request_seq=${req.request_seq} AND target_role='leader'
+                      AND target_id=${req.target_id} AND state='open'",
+            )?
+            should_retry = true
+        }
+    }
+    should_retry
+}
+
 /// Insert one board post inside the caller's write transaction.
 /// `exempt_from_cap = true` is used exclusively by `worker.complete`
 /// `board_notes` so spam limits can never roll back a sealed Git checkpoint.
@@ -378,19 +1001,45 @@ pub fn insert_board_post_tx(
     ts_ms: u64,
     allow_reserved_request_id: bool,
     exempt_from_cap: bool,
-) -> Result<BoardPostResult, str> needs { sql.Db } fails { sql.Error } {
+) -> Result<BoardPostResult, str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     ensure_board_schema_tx(tx)?
     let kind = match validate_board_post_args(author.clone(), args.clone(), allow_reserved_request_id) {
         .Ok(value) => value,
         .Err(code) => return .Err(code),
     }
-    let mentions = args.mentions.clone() ?? []
+    let request_id = match args.request_id.clone() {
+        .Some(id) => id,
+        .None => match try std.Uuid.v4() {
+            .Ok(u) => std.Uuid.text(u),
+            .Err(_) => return .Err("store_unavailable".clone()),
+        },
+    }
+    let raw_mentions = args.mentions.clone() ?? []
     let paths = args.paths.clone() ?? []
     let details = args.details.clone() ?? "".clone()
     let title = args.title.trim()
     let summary = args.summary.trim()
-    let mentions_json = std.json.encode(mentions.clone())
     let paths_json = std.json.encode(paths.clone())
+
+    // Load slice graph when mentioning or routing.
+    let graph_opt: Option<host_blood.missions.delivery.SliceGraph> = if bs_table_exists(tx, "blood_multi_slices")? {
+        try host_blood.missions.delivery.load_slice_graph_tx(tx, author.build_id.clone())
+    } else {
+        .Some(host_blood.missions.delivery.SliceGraph {
+            order: [], nodes: Map.new(), forward: Map.new(), reverse: Map.new(),
+        })
+    }
+    let .Some(graph) = graph_opt else { return .Err("store_unavailable".clone()) }
+
+    let mentions = if !raw_mentions.is_empty() {
+        match validate_and_normalize_mentions(author.role, author.slice_id.clone(), raw_mentions, graph.clone()) {
+            .Ok(norm) => norm,
+            .Err(code) => return .Err(code),
+        }
+    } else {
+        []
+    }
+    let mentions_json = std.json.encode(mentions.clone())
 
     let existing = tx.query_opt<BoardPostRow>(
         sql"SELECT seq AS seq, mission_id AS mission_id, build_id AS build_id,
@@ -398,9 +1047,11 @@ pub fn insert_board_post_tx(
                    generation AS generation, integration_commit AS integration_commit,
                    kind AS kind, urgent AS urgent, mentions_json AS mentions_json,
                    paths_json AS paths_json, title AS title, summary AS summary,
-                   details AS details, request_id AS request_id, created_ms AS created_ms
+                   details AS details, request_id AS request_id, created_ms AS created_ms,
+                   thread_id AS thread_id, in_reply_to AS in_reply_to,
+                   expect_reply AS expect_reply, wake AS wake
             FROM board_posts
-            WHERE build_id=${author.build_id.clone()} AND request_id=${args.request_id.clone()} LIMIT 1",
+            WHERE build_id=${author.build_id.clone()} AND request_id=${request_id.clone()} LIMIT 1",
     )?
     if existing is .Some(row) {
         if row.author_role != author_role_str(author.role)
@@ -419,26 +1070,91 @@ pub fn insert_board_post_tx(
             seq: row.seq.to_u64(),
             urgent: row.urgent != 0i64,
             replayed: true,
+            thread_id: bs_opt_u64(row.thread_id),
+            wake: .Some(row.wake != 0i64),
+            awaiting_reply: .Some(row.expect_reply != 0i64),
         })
     }
 
-    if !mentions.is_empty() {
-        let graph_for_mentions = if bs_table_exists(tx, "blood_multi_slices")? {
-            let graph_opt: Option<host_blood.missions.delivery.SliceGraph> =
-                try host_blood.missions.delivery.load_slice_graph_tx(tx, author.build_id.clone())
-            let .Some(g) = graph_opt else { return .Err("store_unavailable".clone()) }
-            g
-        } else {
-            host_blood.missions.delivery.SliceGraph {
-                order: [], nodes: Map.new(), forward: Map.new(), reverse: Map.new(),
-            }
+    // Resolve thread_id and in_reply_to (flatten onto root post).
+    let in_reply_to = args.in_reply_to
+    let thread_id = args.thread_id
+    let parent_row: Option<BoardPostParentRow> = .None
+    if in_reply_to is .Some(reply_seq) {
+        let p = tx.query_opt<BoardPostParentRow>(
+            sql"SELECT seq, author_role, slice_id, attempt_id, thread_id
+                FROM board_posts WHERE build_id=${author.build_id.clone()} AND seq=${reply_seq.to_i64()} LIMIT 1",
+        )?
+        let .Some(found) = p else { return .Err("invalid_reply_target".clone()) }
+        let root_id = match found.thread_id {
+            .Some(rt) => rt.to_u64(),
+            .None => found.seq.to_u64(),
         }
-        match validate_mentions(author.role, author.slice_id.clone(), mentions.clone(), graph_for_mentions) {
-            .Ok(_) => (),
-            .Err(code) => return .Err(code),
+        thread_id = .Some(root_id)
+        parent_row = .Some(found)
+    } else if thread_id is .Some(tid) {
+        let p = tx.query_opt<BoardPostParentRow>(
+            sql"SELECT seq, author_role, slice_id, attempt_id, thread_id
+                FROM board_posts WHERE build_id=${author.build_id.clone()} AND seq=${tid.to_i64()} LIMIT 1",
+        )?
+        let .Some(found) = p else { return .Err("invalid_thread".clone()) }
+        let root_id = match found.thread_id {
+            .Some(rt) => rt.to_u64(),
+            .None => found.seq.to_u64(),
         }
+        thread_id = .Some(root_id)
     }
 
+    let is_reply = in_reply_to.is_some() || thread_id.is_some()
+    let expect_reply = resolve_expect_reply_flag(author.role, kind, is_reply, args.expect_reply)
+
+    // Determine whether this post settles an open request (explicit or implicit single-request).
+    let asker_id = bs_author_id(author.clone())
+    let settled_requests: Vec<BoardOpenRequestRow> = []
+    if (author.role is .Leader) && (in_reply_to is .Some(rseq)) {
+        let rows = tx.query_as<BoardOpenRequestRow>(
+            sql"SELECT request_seq, asker_role, asker_id, asker_slice_id, target_role, target_id,
+                       target_attempt_id, delivered_turn_id, wake_retry_count
+                FROM board_requests
+                WHERE build_id=${author.build_id.clone()} AND target_role='leader'
+                  AND target_id=${author.mission_id.clone()} AND state='open'
+                  AND request_seq=${rseq.to_i64()}",
+        )?
+        for r in rows.view_of() { settled_requests.push(r.clone()) }
+    } else if (author.role is .Leader) && (kind is .Decision) && in_reply_to.is_none() {
+        // Implicit single-request settle: if Leader posts a decision mentioning a slice
+        // with exactly 1 open request to leader, settle that request so no fake receipt fires.
+        for m in mentions.view_of() {
+            if !m.starts_with("slice:") { continue }
+            let sid = m[6u64..m.len()].clone()
+            let rows = tx.query_as<BoardOpenRequestRow>(
+                sql"SELECT request_seq, asker_role, asker_id, asker_slice_id, target_role, target_id,
+                           target_attempt_id, delivered_turn_id, wake_retry_count
+                    FROM board_requests
+                    WHERE build_id=${author.build_id.clone()} AND target_role='leader'
+                      AND asker_slice_id=${sid} AND state='open'",
+            )?
+            if rows.len() == 1u64 {
+                settled_requests.push(rows[0u64].clone())
+            }
+        }
+    } else if (author.role is .Worker) && (in_reply_to is .Some(rseq)) {
+        let sid = author.slice_id.clone() ?? ""
+        let rows = tx.query_as<BoardOpenRequestRow>(
+            sql"SELECT request_seq, asker_role, asker_id, asker_slice_id, target_role, target_id,
+                       target_attempt_id, delivered_turn_id, wake_retry_count
+                FROM board_requests
+                WHERE build_id=${author.build_id.clone()} AND target_role='worker'
+                  AND target_id=${sid} AND state='open'
+                  AND request_seq=${rseq.to_i64()}",
+        )?
+        for r in rows.view_of() { settled_requests.push(r.clone()) }
+    }
+    let answers_open_request = !settled_requests.is_empty()
+    let wake = resolve_wake_flag(kind, mentions.clone(), is_reply, answers_open_request, expect_reply, args.wake)
+    let urgent = wake || compute_urgent(kind, mentions.clone())
+
+    // Build-level & attempt-level runaway guards (never block worker.complete notes).
     if !exempt_from_cap {
         let build_count = tx.scalar<i64>(
             sql"SELECT count(*) FROM board_posts
@@ -461,37 +1177,173 @@ pub fn insert_board_post_tx(
         }
     }
 
-    let urgent = compute_urgent(kind, mentions.clone())
-    let urgent_i64: i64 = if urgent { 1i64 } else { 0i64 }
+    // DAG-safe target classification for live vs queued mentions.
+    let targets = bs_load_slice_targets_tx(tx, author.build_id.clone())?
+    let live_targets: Vec<str> = []
+    let queued_mentions: Vec<str> = []
+    if (author.role is .Worker) && expect_reply {
+        // Check duplicate-ask guard (`waiting_on`) for leader.
+        let want_leader = mentions.is_empty() || mentions.contains("leader")
+        if want_leader {
+            let dup = tx.scalar_opt<i64>(
+                sql"SELECT request_seq FROM board_requests
+                    WHERE build_id=${author.build_id.clone()} AND asker_role='worker'
+                      AND asker_id=${asker_id.clone()} AND target_role='leader'
+                      AND target_id=${author.mission_id.clone()} AND state='open' LIMIT 1",
+            )?
+            if dup is .Some(open_seq) {
+                return .Err("already_waiting_on_leader: You already have open request #${open_seq} awaiting leader. End your turn to wait (or pass expect_reply: false to add a passive note).")
+            }
+            live_targets.push("leader".clone())
+        }
+        for m in mentions.view_of() {
+            if !m.starts_with("slice:") { continue }
+            let sid = m[6u64..m.len()].clone()
+            let found_live = false
+            for t in targets.view_of() {
+                if t.slice_id != sid { continue }
+                if t.state == "running"
+                    || (t.state == "queued" && t.requeued == 1i64)
+                    || (t.state == "interrupted" && t.error_code == .Some("host_interrupted") && bs_is_parked_attempt_tx(tx, t.attempt_id.clone())?)
+                {
+                    found_live = true
+                }
+                break
+            }
+            if found_live {
+                live_targets.push(m.clone())
+            } else {
+                queued_mentions.push(m.clone())
+            }
+        }
+    } else if (author.role is .Leader) && expect_reply {
+        for m in mentions.view_of() {
+            if !m.starts_with("slice:") { continue }
+            let sid = m[6u64..m.len()].clone()
+            let found_live = false
+            for t in targets.view_of() {
+                if t.slice_id == sid {
+                    found_live = true
+                    break
+                }
+            }
+            if found_live {
+                live_targets.push(m.clone())
+            } else {
+                queued_mentions.push(m.clone())
+            }
+        }
+    }
+
     let next_seq = tx.scalar<i64>(sql"SELECT coalesce(max(seq), 0) + 1 FROM board_posts")?
+    let urgent_i64: i64 = if urgent { 1i64 } else { 0i64 }
+    let expect_i64: i64 = if expect_reply && !live_targets.is_empty() { 1i64 } else { 0i64 }
+    let wake_i64: i64 = if wake { 1i64 } else { 0i64 }
     let slice_bind = host_blood.db.sql_opt_text(author.slice_id.clone())
     let attempt_bind = host_blood.db.sql_opt_text(author.attempt_id.clone())
+    let thread_bind = bs_sql_opt_i64(thread_id)
+    let reply_bind = bs_sql_opt_i64(in_reply_to)
     let _ = tx.exec(
         sql"INSERT INTO board_posts(
                 seq,mission_id,build_id,author_role,slice_id,attempt_id,generation,
                 integration_commit,kind,urgent,mentions_json,paths_json,
-                title,summary,details,request_id,created_ms)
+                title,summary,details,request_id,created_ms,
+                thread_id,in_reply_to,expect_reply,wake)
             VALUES($next_seq,${author.mission_id.clone()},${author.build_id.clone()},
                 ${author_role_str(author.role)},$slice_bind,$attempt_bind,${author.generation.to_i64()},
                 NULL,${post_kind_str(kind)},$urgent_i64,$mentions_json,$paths_json,
-                $title,$summary,$details,${args.request_id.clone()},${ts_ms.to_i64()})",
+                $title,$summary,$details,${request_id.clone()},${ts_ms.to_i64()},
+                $thread_bind,$reply_bind,$expect_i64,$wake_i64)",
     )?
 
-    if urgent {
-        let _ = enqueue_board_steers_tx(
-            tx, author, next_seq.to_u64(), kind, mentions, paths, title, summary, ts_ms,
+    // Settle any open requests answered by this post.
+    for req in settled_requests.view_of() {
+        let _ = tx.exec(
+            sql"UPDATE board_requests
+                SET state='replied', answer_seq=$next_seq, settled_ms=${ts_ms.to_i64()}
+                WHERE request_seq=${req.request_seq} AND target_role=${req.target_role}
+                  AND target_id=${req.target_id} AND state='open'",
         )?
     }
 
+    // Open `board_requests` rows ONLY for live reachable targets (DAG-safe).
+    let awaiting_reply = false
+    if expect_reply && !live_targets.is_empty() {
+        let asker_role_s = author_role_str(author.role)
+        for target_tok in live_targets.view_of() {
+            if target_tok == "leader" {
+                let _ = tx.exec(
+                    sql"INSERT OR IGNORE INTO board_requests(
+                            request_seq,build_id,asker_role,asker_id,asker_slice_id,
+                            target_role,target_id,target_attempt_id,delivered_turn_id,
+                            wake_retry_count,state,answer_seq,reason,created_ms,settled_ms)
+                        VALUES($next_seq,${author.build_id.clone()},$asker_role_s,${asker_id.clone()},
+                            ${host_blood.db.sql_opt_text(author.slice_id.clone())},
+                            'leader',${author.mission_id.clone()},NULL,NULL,
+                            0,'open',NULL,NULL,${ts_ms.to_i64()},NULL)",
+                )?
+                awaiting_reply = true
+            } else if target_tok.starts_with("slice:") {
+                let sid = target_tok[6u64..target_tok.len()].clone()
+                let att_opt: Option<str> = .None
+                for t in targets.view_of() {
+                    if t.slice_id == sid { att_opt = .Some(t.attempt_id.clone()); break }
+                }
+                let _ = tx.exec(
+                    sql"INSERT OR IGNORE INTO board_requests(
+                            request_seq,build_id,asker_role,asker_id,asker_slice_id,
+                            target_role,target_id,target_attempt_id,delivered_turn_id,
+                            wake_retry_count,state,answer_seq,reason,created_ms,settled_ms)
+                        VALUES($next_seq,${author.build_id.clone()},$asker_role_s,${asker_id.clone()},
+                            ${host_blood.db.sql_opt_text(author.slice_id.clone())},
+                            'worker',$sid,${host_blood.db.sql_opt_text(att_opt)},NULL,
+                            0,'open',NULL,NULL,${ts_ms.to_i64()},NULL)",
+                )?
+                awaiting_reply = true
+            }
+        }
+    }
+
+    // Enqueue wakes/steers for target Workers when wake=true or answering an open request.
+    if wake {
+        let reply_worker_attempts: Vec<str> = []
+        for req in settled_requests.view_of() {
+            if req.asker_role == "worker" {
+                reply_worker_attempts.push(req.asker_id.clone())
+            }
+        }
+        let _ = enqueue_board_steers_tx(
+            tx, author.clone(), next_seq.to_u64(), kind, mentions.clone(), paths, title, summary,
+            details.len() > 0u64, thread_id, in_reply_to, expect_reply, reply_worker_attempts, ts_ms,
+        )?
+    }
+
+    let hint: Option<str> = if awaiting_reply && !queued_mentions.is_empty() {
+        .Some("Awaiting reply from live target(s); queued slice mention(s) will see this post in their startup digest. End your turn to wait.".clone())
+    } else if awaiting_reply {
+        .Some("End your turn to wait; Host will wake you in this session when a reply, receipt, or failure arrives.".clone())
+    } else if !queued_mentions.is_empty() {
+        .Some("Mentioned slice(s) are queued and will see this post in their startup digest.".clone())
+    } else {
+        .None
+    }
+
+    let _ = parent_row
     .Ok(BoardPostResult {
         seq: next_seq.to_u64(),
         urgent,
         replayed: false,
+        thread_id,
+        wake: .Some(wake),
+        awaiting_reply: .Some(awaiting_reply),
+        live_targets: if live_targets.is_empty() { .None } else { .Some(live_targets) },
+        queued_mentions: if queued_mentions.is_empty() { .None } else { .Some(queued_mentions) },
+        hint,
     })
 }
 
-/// Split a `worker.message_leader` body (up to 4096B) safely on UTF-8 char
-/// boundaries into `(title, summary, details)` and mirror into `board_posts`.
+/// Split a `worker.message_leader` body safely on UTF-8 char boundaries into
+/// `(title, summary, details)` and mirror into `board_posts`.
 pub fn mirror_leader_note_tx(
     tx: sql.Tx,
     mission_id: str,
@@ -503,12 +1355,13 @@ pub fn mirror_leader_note_tx(
     note_kind: str,
     text: str,
     ts_ms: u64,
-) needs { sql.Db } fails { sql.Error } {
+) -> Result<BoardPostResult, str> needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let mapped_kind = match note_kind {
         "question" => "question",
         "blocker" => "blocker",
         _ => "discovery",
     }
+    let ask_reply = mapped_kind == "question" || mapped_kind == "blocker"
     let first_line = text.lines()[0u64].trim()
     let title_src = if first_line.is_empty() { text.trim() } else { first_line }
     let title = utf8_bounded_prefix(title_src, BOARD_TITLE_MAX)
@@ -523,18 +1376,17 @@ pub fn mirror_leader_note_tx(
         generation,
     }
     let args = BoardPostArgs {
-        request_id: "note:${note_seq}",
+        request_id: .Some("note:${note_seq}"),
         kind: mapped_kind,
         title,
         summary,
         details,
         paths: .None,
-        mentions: .Some(["leader"]),
+        mentions: if ask_reply { .Some(["leader"]) } else { .None },
+        expect_reply: .Some(ask_reply),
+        wake: .Some(ask_reply),
     }
-    match insert_board_post_tx(tx, author, args, ts_ms, true, true)? {
-        .Ok(_) => (),
-        .Err(_) => fail sql.Error.Internal,
-    }
+    insert_board_post_tx(tx, author, args, ts_ms, true, true)?
 }
 
 /// Insert bounded `worker.complete` `board_notes` inside Tx 2 (exempt from cap).
@@ -547,7 +1399,7 @@ pub fn insert_complete_board_notes_tx(
     generation: u64,
     notes: Vec<BoardNoteInput>,
     ts_ms: u64,
-) needs { sql.Db } fails { sql.Error } {
+) needs { sql.Db, std.sys.Random } fails { sql.Error } {
     let author = BoardAuthor {
         mission_id: mission_id.clone(),
         build_id: build_id.clone(),
@@ -559,13 +1411,15 @@ pub fn insert_complete_board_notes_tx(
     for index in 0..notes.len() {
         let note = notes[index].clone()
         let args = BoardPostArgs {
-            request_id: "complete:${attempt_id}:${index}",
+            request_id: .Some("complete:${attempt_id}:${index}"),
             kind: note.kind.clone(),
             title: note.title.clone(),
             summary: note.summary.clone(),
             details: .None,
             paths: note.paths.clone(),
             mentions: .None,
+            expect_reply: .Some(false),
+            wake: .Some(false),
         }
         match insert_board_post_tx(tx, author.clone(), args, ts_ms, true, true)? {
             .Ok(_) => (),
@@ -602,8 +1456,7 @@ pub fn drop_attempt_board_steers_tx(
     )?
 }
 
-/// Enqueue `board_steers` rows for currently running, non-retired target attempts.
-/// Workers can never steer unrelated slices (Leader mediates cross-slice steers).
+/// Enqueue `board_steers` rows for currently live, parked, or requeued target attempts.
 priv fn enqueue_board_steers_tx(
     tx: sql.Tx,
     author: BoardAuthor,
@@ -613,32 +1466,14 @@ priv fn enqueue_board_steers_tx(
     paths: Vec<str>,
     title: str,
     summary: str,
+    has_details: bool,
+    thread_id: Option<u64>,
+    in_reply_to: Option<u64>,
+    expect_reply: bool,
+    reply_worker_attempts: Vec<str>,
     ts_ms: u64,
 ) needs { sql.Db } fails { sql.Error } {
-    if !bs_table_exists(tx, "blood_multi_slices")? { return }
-    let targets = if bs_table_exists(tx, "blood_multi_worker_control")? {
-        tx.query_as<BoardTargetAttemptRow>(
-            sql"SELECT s.slice_id AS slice_id, s.attempt_id AS attempt_id,
-                       coalesce(c.generation, 0) AS generation
-                FROM blood_multi_slices s
-                LEFT JOIN blood_multi_worker_control c ON c.attempt_id=s.attempt_id
-                WHERE s.build_id=${author.build_id.clone()}
-                  AND s.attempt_id IS NOT NULL
-                  AND s.state = 'running'
-                  AND c.intent IS NULL
-                  AND coalesce(s.error_code,'') != 'slice_retired'",
-        )?
-    } else {
-        tx.query_as<BoardTargetAttemptRow>(
-            sql"SELECT s.slice_id AS slice_id, s.attempt_id AS attempt_id,
-                       0 AS generation
-                FROM blood_multi_slices s
-                WHERE s.build_id=${author.build_id.clone()}
-                  AND s.attempt_id IS NOT NULL
-                  AND s.state = 'running'
-                  AND coalesce(s.error_code,'') != 'slice_retired'",
-        )?
-    }
+    let targets = bs_load_slice_targets_tx(tx, author.build_id.clone())?
     if targets.is_empty() { return }
     let graph_opt: Option<host_blood.missions.delivery.SliceGraph> =
         try host_blood.missions.delivery.load_slice_graph_tx(tx, author.build_id.clone())
@@ -662,32 +1497,36 @@ priv fn enqueue_board_steers_tx(
         title: title.clone(),
         summary: summary.clone(),
         paths: paths.clone(),
-        has_details: false,
+        has_details,
+        thread_id,
+        in_reply_to,
+        expect_reply: .Some(expect_reply),
         graph_impact: impact_text,
     }
     let payload = format_board_notice("board_steer", [item], [])
-    let post_seq_i64 = post_seq.to_i64()
+    let key = "post:${post_seq}"
     for target in targets.view_of() {
         if (author.role is .Worker) && author.attempt_id == .Some(target.attempt_id.clone()) {
             continue
         }
-        let should_steer = match author.role {
+        let is_reply_target = reply_worker_attempts.contains(target.attempt_id.clone())
+        let should_steer = is_reply_target || match author.role {
             .Leader => (kind is .Decision)
                 || mentions.contains("*")
                 || mentions.contains("slice:${target.slice_id}"),
-            .Host => (kind is .Decision) || mentions.contains("*") || mentions.contains("slice:${target.slice_id}"),
+            .Host => (kind is .Decision)
+                || mentions.contains("*")
+                || mentions.contains("slice:${target.slice_id}"),
             .Worker => match author.slice_id.clone() {
-                .Some(src) => (kind is .ContractNote || kind is .Warning)
-                    && host_blood.missions.delivery.slice_downstream(graph.clone(), src).contains(target.slice_id.clone()),
+                .Some(src) => mentions.contains("slice:${target.slice_id}")
+                    || ((kind is .ContractNote || kind is .Warning)
+                        && host_blood.missions.delivery.slice_downstream(graph.clone(), src).contains(target.slice_id.clone())),
                 .None => false,
             },
         }
         if !should_steer { continue }
-        let _ = tx.exec(
-            sql"INSERT OR IGNORE INTO board_steers(
-                    build_id,attempt_id,generation,max_post_seq,payload,state,created_ms,delivered_ms)
-                VALUES(${author.build_id.clone()},${target.attempt_id.clone()},${target.generation},
-                    $post_seq_i64,${payload.clone()},'queued',${ts_ms.to_i64()},NULL)",
+        let _ = bs_enqueue_one_steer_tx(
+            tx, author.build_id.clone(), target.clone(), "post", key.clone(), post_seq, payload.clone(), ts_ms,
         )?
     }
 }
@@ -757,14 +1596,17 @@ pub fn take_board_steer(
                     sql"UPDATE board_steers SET state='delivered', delivered_ms=${ts_ms.to_i64()}
                         WHERE seq=${steer.seq}",
                 )?
-                ensure_board_schema_tx(tx)?
-                let _ = tx.exec(
-                    sql"INSERT INTO board_cursors(build_id,reader_kind,reader_id,last_seen_seq,last_wake_seq,updated_ms)
-                        VALUES(${build_id.clone()},'attempt',${attempt_id.clone()},${steer.max_post_seq},0,${ts_ms.to_i64()})
-                        ON CONFLICT(build_id,reader_kind,reader_id) DO UPDATE SET
-                            last_seen_seq=MAX(last_seen_seq, excluded.last_seen_seq),
-                            updated_ms=excluded.updated_ms",
-                )?
+                // Only advance `last_seen_seq` for real board posts (never for receipt/failure).
+                if steer.max_post_seq > 0i64 {
+                    ensure_board_schema_tx(tx)?
+                    let _ = tx.exec(
+                        sql"INSERT INTO board_cursors(build_id,reader_kind,reader_id,last_seen_seq,last_wake_seq,updated_ms)
+                            VALUES(${build_id.clone()},'attempt',${attempt_id.clone()},${steer.max_post_seq},0,${ts_ms.to_i64()})
+                            ON CONFLICT(build_id,reader_kind,reader_id) DO UPDATE SET
+                                last_seen_seq=MAX(last_seen_seq, excluded.last_seen_seq),
+                                updated_ms=excluded.updated_ms",
+                    )?
+                }
                 .Some(TakenBoardSteer {
                     seq: steer.seq.to_u64(),
                     max_post_seq: steer.max_post_seq.to_u64(),
@@ -778,11 +1620,24 @@ pub fn take_board_steer(
     }
 }
 
-/// Read filtered board posts for `board.read`.
+/// Read filtered board posts for `board.read`. Pushes filters into SQL BEFORE `LIMIT`.
+/// Only advances `board_cursors.last_seen_seq` when `reader` is provided,
+/// `mark_read != false`, and NO subset filter is active (prevents scalar cursor
+/// from silently skipping earlier unseen posts of another kind/thread).
 pub fn board_read_tx(
     tx: sql.Tx,
     build_id: str,
     args: BoardReadArgs,
+) -> Result<BoardReadResult, str> needs { sql.Db } fails { sql.Error } {
+    board_read_for_reader_tx(tx, build_id, args, .None, 0u64)?
+}
+
+pub fn board_read_for_reader_tx(
+    tx: sql.Tx,
+    build_id: str,
+    args: BoardReadArgs,
+    reader: Option<BoardReader>,
+    ts_ms: u64,
 ) -> Result<BoardReadResult, str> needs { sql.Db } fails { sql.Error } {
     if !bs_table_exists(tx, "board_posts")? {
         return .Ok(BoardReadResult { head_seq: 0u64, posts: [] })
@@ -795,35 +1650,82 @@ pub fn board_read_tx(
         .Some(raw) => if raw == 0u64 { 20u64 } else if raw > 50u64 { 50u64 } else { raw },
         .None => 20u64,
     }
-    let after_seq: i64 = if args.ids.is_some() && args.after_seq.is_none() {
+    let last_seen: i64 = match reader.clone() {
+        .Some(r) => if bs_table_exists(tx, "board_cursors")? {
+            tx.scalar_opt<i64>(
+                sql"SELECT last_seen_seq FROM board_cursors
+                    WHERE build_id=${build_id.clone()} AND reader_kind=${r.kind} AND reader_id=${r.id} LIMIT 1",
+            )? ?? 0i64
+        } else {
+            0i64
+        },
+        .None => 0i64,
+    }
+    let floor: i64 = if args.ids.is_some() && args.after_seq.is_none() {
         0i64
+    } else if args.unread_only == .Some(true) {
+        let base = (args.after_seq ?? 0u64).to_i64()
+        if base > last_seen { base } else { last_seen }
     } else {
         (args.after_seq ?? 0u64).to_i64()
     }
-    let rows = tx.query_as<BoardPostRow>(
-        sql"SELECT seq AS seq, mission_id AS mission_id, build_id AS build_id,
-                   author_role AS author_role, slice_id AS slice_id, attempt_id AS attempt_id,
-                   generation AS generation, integration_commit AS integration_commit,
-                   kind AS kind, urgent AS urgent, mentions_json AS mentions_json,
-                   paths_json AS paths_json, title AS title, summary AS summary,
-                   details AS details, request_id AS request_id, created_ms AS created_ms
-            FROM board_posts
-            WHERE build_id=${build_id.clone()} AND seq>$after_seq
-            ORDER BY seq ASC LIMIT 256",
+    // Build dynamic SQL WHERE before LIMIT so builds > 256 posts never hide matches.
+    let conds: Vec<str> = ["build_id=?1", "seq>?2"]
+    let params: Vec<sql.Val> = [sql.text(build_id.clone()), sql.int(floor)]
+    let next_idx: u64 = 3u64
+    if args.kind.clone() is .Some(k) {
+        conds.push("kind=?${next_idx}")
+        params.push(sql.text(k))
+        next_idx += 1u64
+    }
+    if args.kinds.clone() is .Some(ks) && !ks.is_empty() {
+        let placeholders: Vec<str> = []
+        for k in ks.view_of() {
+            placeholders.push("?${next_idx}")
+            params.push(sql.text(k.clone()))
+            next_idx += 1u64
+        }
+        conds.push("kind IN (${std.text.join(placeholders, ",")})")
+    }
+    if args.slice_id.clone() is .Some(sid) {
+        conds.push("slice_id=?${next_idx}")
+        params.push(sql.text(sid))
+        next_idx += 1u64
+    }
+    if args.thread_id is .Some(tid) {
+        conds.push("(seq=?${next_idx} OR thread_id=?${next_idx})")
+        params.push(sql.int(tid.to_i64()))
+        next_idx += 1u64
+    }
+    if args.ids.clone() is .Some(ids) && !ids.is_empty() {
+        let placeholders: Vec<str> = []
+        for id in ids.view_of() {
+            placeholders.push("?${next_idx}")
+            params.push(sql.int(id.to_i64()))
+            next_idx += 1u64
+        }
+        conds.push("seq IN (${std.text.join(placeholders, ",")})")
+    }
+    let has_path_filter = args.path_prefix.is_some()
+    let sql_limit: u64 = if has_path_filter { 256u64 } else { limit }
+    let where_sql = std.text.join(conds, " AND ")
+    let rows = host_blood.db.sql_rows_tx(
+        tx,
+        "SELECT seq, mission_id, build_id, author_role, slice_id, attempt_id,
+                generation, integration_commit, kind, urgent, mentions_json,
+                paths_json, title, summary, details, request_id, created_ms,
+                thread_id, in_reply_to, expect_reply, wake
+         FROM board_posts
+         WHERE ${where_sql}
+         ORDER BY seq ASC LIMIT ${sql_limit}",
+        params,
     )?
     let posts: Vec<BoardPostView> = []
-    for row in rows.view_of() {
+    let max_seen_seq: i64 = 0i64
+    for i in 0u64..rows.len() {
         if posts.len() >= limit { break }
-        if args.ids.clone() is .Some(ids) {
-            if !ids.contains(row.seq.to_u64()) { continue }
-        }
-        if args.kind.clone() is .Some(k) {
-            if row.kind != k { continue }
-        }
-        if args.slice_id.clone() is .Some(sid) {
-            if row.slice_id != .Some(sid) { continue }
-        }
-        let paths = std.json.decode<Vec<str>>(row.paths_json.clone()) ?? []
+        let paths_json = host_blood.db.sql_opt_text_at(rows, i, 11u64) ?? "[]"
+        let paths = std.json.decode<Vec<str>>(paths_json) ?? []
         if args.path_prefix.clone() is .Some(prefix) {
             let hit = false
             for p in paths.view_of() {
@@ -831,27 +1733,117 @@ pub fn board_read_tx(
             }
             if !hit { continue }
         }
-        let mentions = std.json.decode<Vec<str>>(row.mentions_json.clone()) ?? []
-        let status = attempt_status_tx(tx, build_id.clone(), row.author_role.clone(), row.slice_id.clone(), row.attempt_id.clone())?
+        let seq_i64 = host_blood.db.sql_int_at(rows, i, 0u64) ?? 0i64
+        if seq_i64 > max_seen_seq { max_seen_seq = seq_i64 }
+        let author_role = host_blood.db.sql_opt_text_at(rows, i, 3u64) ?? "worker"
+        let slice_id = host_blood.db.sql_opt_text_at(rows, i, 4u64)
+        let attempt_id = host_blood.db.sql_opt_text_at(rows, i, 5u64)
+        let integration_commit = host_blood.db.sql_opt_text_at(rows, i, 7u64)
+        let kind = host_blood.db.sql_opt_text_at(rows, i, 8u64) ?? "discovery"
+        let urgent_i64 = host_blood.db.sql_int_at(rows, i, 9u64) ?? 0i64
+        let mentions_json = host_blood.db.sql_opt_text_at(rows, i, 10u64) ?? "[]"
+        let mentions = std.json.decode<Vec<str>>(mentions_json) ?? []
+        let title = host_blood.db.sql_opt_text_at(rows, i, 12u64) ?? ""
+        let summary = host_blood.db.sql_opt_text_at(rows, i, 13u64) ?? ""
+        let details = host_blood.db.sql_opt_text_at(rows, i, 14u64) ?? ""
+        let created_ms = host_blood.db.sql_int_at(rows, i, 16u64) ?? 0i64
+        let thread_id = bs_opt_u64(host_blood.db.sql_int_at(rows, i, 17u64))
+        let in_reply_to = bs_opt_u64(host_blood.db.sql_int_at(rows, i, 18u64))
+        let expect_i64 = host_blood.db.sql_int_at(rows, i, 19u64) ?? 0i64
+        let wake_i64 = host_blood.db.sql_int_at(rows, i, 20u64) ?? 0i64
+        let status = attempt_status_tx(tx, build_id.clone(), author_role.clone(), slice_id.clone(), attempt_id.clone())?
         posts.push(BoardPostView {
-            seq: row.seq.to_u64(),
-            author_role: row.author_role.clone(),
-            slice_id: row.slice_id.clone(),
-            attempt_id: row.attempt_id.clone(),
+            seq: seq_i64.to_u64(),
+            author_role: author_role.clone(),
+            slice_id,
+            attempt_id,
             attempt_status: status,
-            integration_commit: row.integration_commit.clone(),
-            kind: row.kind.clone(),
-            urgent: row.urgent != 0i64,
-            authoritative: row.author_role == "leader" && row.kind == "decision",
+            integration_commit,
+            kind: kind.clone(),
+            urgent: urgent_i64 != 0i64,
+            authoritative: author_role == "leader" && kind == "decision",
             mentions,
             paths,
-            title: row.title.clone(),
-            summary: row.summary.clone(),
-            details: if row.details.is_empty() { .None } else { .Some(row.details.clone()) },
-            created_ms: row.created_ms.to_u64(),
+            title,
+            summary,
+            details: if details.is_empty() { .None } else { .Some(details) },
+            thread_id,
+            in_reply_to,
+            expect_reply: .Some(expect_i64 != 0i64),
+            wake: .Some(wake_i64 != 0i64),
+            created_ms: created_ms.to_u64(),
         })
     }
+    let has_subset_filter = args.ids.is_some()
+        || args.kind.is_some()
+        || args.kinds.is_some()
+        || args.thread_id.is_some()
+        || args.slice_id.is_some()
+        || args.path_prefix.is_some()
+        || (args.after_seq is .Some(a) && a.to_i64() > last_seen)
+    let want_mark = args.mark_read ?? true
+    if (reader.clone() is .Some(r)) && want_mark && !has_subset_filter && max_seen_seq > last_seen {
+        ensure_board_schema_tx(tx)?
+        let _ = tx.exec(
+            sql"INSERT INTO board_cursors(build_id,reader_kind,reader_id,last_seen_seq,last_wake_seq,updated_ms)
+                VALUES(${build_id},${r.kind},${r.id},$max_seen_seq,0,${ts_ms.to_i64()})
+                ON CONFLICT(build_id,reader_kind,reader_id) DO UPDATE SET
+                    last_seen_seq=MAX(last_seen_seq, excluded.last_seen_seq),
+                    updated_ms=excluded.updated_ms",
+        )?
+    }
     .Ok(BoardReadResult { head_seq, posts })
+}
+
+/// 1-line passive unread summary grouped by `kind`, excluding self-authored
+/// posts and any `shown_seqs` already printed inline in the current wake.
+pub fn unread_board_summary_tx(
+    tx: sql.Tx,
+    build_id: str,
+    reader_kind: str,
+    reader_id: str,
+    self_attempt_id: Option<str>,
+    shown_seqs: Vec<u64>,
+) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if !bs_table_exists(tx, "board_posts")? { return .None }
+    let last_seen = if bs_table_exists(tx, "board_cursors")? {
+        tx.scalar_opt<i64>(
+            sql"SELECT last_seen_seq FROM board_cursors
+                WHERE build_id=${build_id.clone()} AND reader_kind=${reader_kind.clone()}
+                  AND reader_id=${reader_id} LIMIT 1",
+        )? ?? 0i64
+    } else {
+        0i64
+    }
+    let conds: Vec<str> = ["build_id=?1", "seq>?2"]
+    let params: Vec<sql.Val> = [sql.text(build_id), sql.int(last_seen)]
+    let next_idx: u64 = 3u64
+    if reader_kind == "leader" {
+        conds.push("author_role != 'leader'")
+    } else if self_attempt_id is .Some(aid) {
+        conds.push("coalesce(attempt_id,'') != ?${next_idx}")
+        params.push(sql.text(aid))
+        next_idx += 1u64
+    }
+    for seq in shown_seqs.view_of() {
+        conds.push("seq != ?${next_idx}")
+        params.push(sql.int(seq.to_i64()))
+        next_idx += 1u64
+    }
+    let rows = host_blood.db.sql_rows_tx(
+        tx,
+        "SELECT kind, count(*) FROM board_posts WHERE ${std.text.join(conds, " AND ")} GROUP BY kind ORDER BY kind ASC",
+        params,
+    )?
+    if rows.is_empty() { return .None }
+    let parts: Vec<str> = []
+    for i in 0u64..rows.len() {
+        let kind = host_blood.db.sql_opt_text_at(rows, i, 0u64) ?? continue
+        let cnt = host_blood.db.sql_int_at(rows, i, 1u64) ?? 0i64
+        if cnt > 0i64 { parts.push("${cnt} ${kind}") }
+    }
+    if parts.is_empty() { return .None }
+    .Some("Unread on board: ${std.text.join(parts, ", ")} — call board.read({ unread_only: true }) to catch up.")
 }
 
 priv fn bs_role_of(raw: str) -> AuthorRole {
@@ -893,10 +1885,6 @@ priv fn bs_slice_owned_paths_tx(
 
 /// Drain up to 3 relevant unread board posts for `recipient`, returning a
 /// JSON-fenced notice string (or `.None` when nothing relevant is unread).
-///
-/// Always advances `last_seen_seq` past skipped `Hidden` posts so consecutive
-/// unrelated posts can never stall the cursor. For `Leader`, also advances
-/// `last_wake_seq` so seen posts never trigger a duplicate wake turn.
 pub fn take_board_notice(
     db_path: str,
     build_id: str,
@@ -909,9 +1897,9 @@ pub fn take_board_notice(
             sql.tx_write(|mut tx: sql.Tx| -> Option<str> {
                 if !bs_table_exists(tx, "board_posts")? { return .None }
                 ensure_board_schema_tx(tx)?
-                let (reader_kind, reader_id) = match recipient.clone() {
-                    .Leader { mission_id } => ("leader", mission_id),
-                    .Worker { attempt_id, .. } => ("attempt", attempt_id),
+                let (reader_kind, reader_id, self_slice): (str, str, Option<str>) = match recipient.clone() {
+                    .Leader { mission_id } => ("leader", mission_id, .None),
+                    .Worker { attempt_id, slice_id, .. } => ("attempt", attempt_id, .Some(slice_id)),
                 }
                 let cursor_row = tx.query_opt<BoardCursorRow>(
                     sql"SELECT last_seen_seq AS last_seen_seq, last_wake_seq AS last_wake_seq
@@ -928,7 +1916,9 @@ pub fn take_board_notice(
                                generation AS generation, integration_commit AS integration_commit,
                                kind AS kind, urgent AS urgent, mentions_json AS mentions_json,
                                paths_json AS paths_json, title AS title, summary AS summary,
-                               details AS details, request_id AS request_id, created_ms AS created_ms
+                               details AS details, request_id AS request_id, created_ms AS created_ms,
+                               thread_id AS thread_id, in_reply_to AS in_reply_to,
+                               expect_reply AS expect_reply, wake AS wake
                         FROM board_posts
                         WHERE build_id=${build_id.clone()} AND seq>$last_seen
                         ORDER BY seq ASC LIMIT 256",
@@ -989,6 +1979,9 @@ pub fn take_board_notice(
                             summary: row.summary.clone(),
                             paths,
                             has_details: !row.details.is_empty(),
+                            thread_id: bs_opt_u64(row.thread_id),
+                            in_reply_to: bs_opt_u64(row.in_reply_to),
+                            expect_reply: .Some(row.expect_reply != 0i64),
                             graph_impact: impact,
                         })
                         advance_to = row.seq
@@ -1010,7 +2003,8 @@ pub fn take_board_notice(
                     )?
                 }
                 if items.is_empty() { return .None }
-                .Some(format_board_notice("board_update", items, more_ids))
+                let (waiting, owed) = open_request_reminders_tx(tx, build_id, reader_kind, reader_id, self_slice)?
+                .Some(format_board_notice_with_reminders("board_update", items, more_ids, waiting, owed))
             })?
         }
     } {
@@ -1020,7 +2014,8 @@ pub fn take_board_notice(
 }
 
 /// Build the initial `<board_digest>`-equivalent JSON notice for a newly
-/// claimed/resumed Worker attempt and initialize its `last_seen_seq` cursor.
+/// claimed/resumed Worker attempt and advance `last_seen_seq` cleanly up to
+/// `included_max_seq` (breaking on first overflow so no unseen post is skipped).
 pub fn build_worker_board_digest(
     db_path: str,
     build_id: str,
@@ -1047,7 +2042,9 @@ pub fn build_worker_board_digest(
                                generation AS generation, integration_commit AS integration_commit,
                                kind AS kind, urgent AS urgent, mentions_json AS mentions_json,
                                paths_json AS paths_json, title AS title, summary AS summary,
-                               details AS details, request_id AS request_id, created_ms AS created_ms
+                               details AS details, request_id AS request_id, created_ms AS created_ms,
+                               thread_id AS thread_id, in_reply_to AS in_reply_to,
+                               expect_reply AS expect_reply, wake AS wake
                         FROM board_posts
                         WHERE build_id=${build_id.clone()}
                         ORDER BY seq ASC LIMIT 256",
@@ -1057,6 +2054,7 @@ pub fn build_worker_board_digest(
                 let more_ids: Vec<u64> = []
                 let included_max_seq: i64 = 0i64
                 let total_bytes: u64 = 0u64
+                let overflowed = false
                 for row in rows.view_of() {
                     let kind = parse_post_kind(row.kind.clone()) ?? continue
                     let role = bs_role_of(row.author_role.clone())
@@ -1064,8 +2062,10 @@ pub fn build_worker_board_digest(
                     if (role is .Worker) && (status == "retired" || status == "superseded") {
                         continue
                     }
+                    let mentions = std.json.decode<Vec<str>>(row.mentions_json.clone()) ?? []
                     let paths = std.json.decode<Vec<str>>(row.paths_json.clone()) ?? []
                     let include = ((role is .Leader) && (kind is .Decision))
+                        || mentions.contains("slice:${slice_id}")
                         || ((kind is .Warning || kind is .ContractNote) && paths_overlap(paths.clone(), owned_paths.clone()))
                         || match row.slice_id.clone() {
                             .Some(src) => direct_up.contains(src.clone())
@@ -1073,8 +2073,13 @@ pub fn build_worker_board_digest(
                             .None => false,
                         }
                     if !include { continue }
+                    if overflowed {
+                        more_ids.push(row.seq.to_u64())
+                        continue
+                    }
                     let est = row.title.len() + row.summary.len() + 64u64
                     if picked.len() >= BOARD_DIGEST_MAX_POSTS || total_bytes + est > BOARD_DIGEST_MAX_BYTES {
+                        overflowed = true
                         more_ids.push(row.seq.to_u64())
                         continue
                     }
@@ -1094,10 +2099,13 @@ pub fn build_worker_board_digest(
                         summary: row.summary.clone(),
                         paths,
                         has_details: !row.details.is_empty(),
+                        thread_id: bs_opt_u64(row.thread_id),
+                        in_reply_to: bs_opt_u64(row.in_reply_to),
+                        expect_reply: .Some(row.expect_reply != 0i64),
                         graph_impact: .None,
                     })
                 }
-                if included_max_seq > 0i64 && more_ids.is_empty() {
+                if included_max_seq > 0i64 {
                     let _ = tx.exec(
                         sql"INSERT INTO board_cursors(build_id,reader_kind,reader_id,last_seen_seq,last_wake_seq,updated_ms)
                             VALUES(${build_id.clone()},'attempt',${attempt_id.clone()},$included_max_seq,0,${ts_ms.to_i64()})
@@ -1114,4 +2122,67 @@ pub fn build_worker_board_digest(
         .Ok(value) => value,
         .Err(_) => .None,
     }
+}
+
+/// Render the proactive Build team context, concrete communication triggers,
+/// and wait/reply discipline protocol injected into every Worker prompt.
+pub fn build_worker_team_context(
+    db_path: str,
+    build_id: str,
+    slice_id: str,
+    attempt_id: str,
+    project_id: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let up_list = "none"
+    let down_list = "none"
+    let unread_line = ""
+    if !build_id.is_empty() && (std.sys.Fs.exists(db_path.clone()) ?? false) {
+        let info: Option<(str, str, Option<str>)> = try {
+            provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
+                sql.tx(|mut tx: sql.Tx| -> (str, str, Option<str>) {
+                    let up_s = "none"
+                    let down_s = "none"
+                    if bs_table_exists(tx, "blood_multi_slices")? {
+                        let graph_opt: Option<host_blood.missions.delivery.SliceGraph> =
+                            try host_blood.missions.delivery.load_slice_graph_tx(tx, build_id.clone())
+                        if graph_opt is .Some(graph) {
+                            let up = host_blood.missions.delivery.slice_direct_upstream(graph.clone(), slice_id.clone())
+                            let down = host_blood.missions.delivery.slice_direct_downstream(graph, slice_id.clone())
+                            if !up.is_empty() { up_s = std.text.join(up, ", ") }
+                            if !down.is_empty() { down_s = std.text.join(down, ", ") }
+                        }
+                    }
+                    let unread = unread_board_summary_tx(
+                        tx, build_id.clone(), "attempt", attempt_id.clone(), .Some(attempt_id.clone()), [],
+                    )?
+                    (up_s, down_s, unread)
+                })?
+            }
+        }
+        if info is .Some((u, d, ur)) {
+            up_list = u
+            down_list = d
+            if ur is .Some(line) { unread_line = "\n- ${line}" }
+        }
+    }
+    """
+## Build team & coordination
+
+You are Worker for slice `${slice_id}` (project `${project_id}`).
+- Leader: `leader` (owns scope, trade-offs, cross-slice decisions)
+- Upstream (already integrated): ${up_list}
+- Downstream (queued until you integrate): ${down_list}${unread_line}
+
+## When to use `board.post` (be proactive — don't guess silently)
+- **Design ambiguity / trade-off:** Two valid approaches with different API/behavior/scope impact → post `kind: "question"`, `mentions: ["leader"]`, `expect_reply: true`, then **end your turn** to wait.
+- **Stuck after 2 attempts:** Same test/build/type error fails twice → post `kind: "blocker"`, `mentions: ["leader"]`, `expect_reply: true` with exact error output and your hypothesis.
+- **Contract / boundary change:** Need to alter an exported signature or file outside your `owned_paths` → post `kind: "contract_note"`, `mentions: ["leader", <affected_downstream>]`, `expect_reply: true` (Leader answers now; queued downstream sees it in its startup digest).
+- **Useful repo gotcha:** Non-blocking quirk teammates should know → post `kind: "discovery"` or `"warning"` with `wake: false` ($0 wake cost).
+
+## Waiting & discipline rules
+- After posting with `expect_reply: true`, **end your turn** — do NOT poll `board.read` or call `worker.complete`. Host wakes you in this same session with the reply, receipt, or failure.
+- State what you decided, why, and which file/line to read.
+- Do NOT send thanks, acknowledgements, or "I'm done" replies (every wake costs a full turn).
+- When replying to an open request in `HOST_BOARD_NOTICE`, pass `in_reply_to: <seq>`.
+"""
 }

@@ -42,7 +42,7 @@ test "board_wake respects Blood-native fences and skips leader_adjustment_messag
                         slice_id: .Some("api"), attempt_id: .Some("att-1"), generation: 0u64,
                     },
                     host_blood.missions.board.BoardPostArgs {
-                        request_id: "20000000-0000-4000-8000-000000000001",
+                        request_id: .Some("20000000-0000-4000-8000-000000000001"),
                         kind: "blocker",
                         title: "Auth 401",
                         summary: "Empty cookie returns 401",

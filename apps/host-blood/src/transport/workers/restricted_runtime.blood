@@ -191,6 +191,10 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
         .Some(text) => "${text}\n\n",
         .None => "",
     }
+    let team_context = host_blood.missions.board.build_worker_team_context(
+        db_path.clone(), claim.build.build_id.clone(), claim.slice.slice_id.clone(),
+        claim.attempt_id.clone(), claim.slice.project_id.clone(),
+    )
     let (outcome, frozen, cleanup_ok) = provide {
         host_blood.missions.work_slices.Slices.ForClaim(claim.slice.slice_id),
         host_blood.projects.SqliteStore(db_path), host_blood.projects.GitCheckoutResolver,
@@ -225,7 +229,7 @@ priv fn restricted_worker_run(db_path: str, claim: host_blood.missions.work_slic
         host_blood.agents.Granted,
         host_blood.missions.workers.Worker.Host(host_blood.missions.workers.RunConfig {
             selection: selection.clone(), use_claim_base: true, restricted: true,
-            toolkit_tools: .Some(tools), toolkit_context: "${board_digest}${required}",
+            toolkit_tools: .Some(tools), toolkit_context: "${board_digest}${team_context}\n\n${required}",
             context_db: .Some(db_path.clone()),
             graph_chat: true,
         }),

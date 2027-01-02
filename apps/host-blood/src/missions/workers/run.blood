@@ -406,9 +406,10 @@ priv fn run_graph_exchanges(
             for previous in recent.view_of() { steer_history.push(previous.clone()) }
             let hex = host_blood.missions.specify.reference_digest("board-steer:${owner.attempt}:${steer.seq}")
             let steer_req_id = "${hex[0..8]}-${hex[8..12]}-4${hex[13..16]}-8${hex[17..20]}-${hex[20..32]}"
+            let resume_note = if parked.is_some() { "\n\n(You resumed after waiting; check git status / your draft before continuing.)" } else { "" }
             let steer_request = host_blood.agents.RunRequest {
                 request_id: steer_req_id, effective_selection: config.selection.clone(),
-                text: steer.payload.clone(), history: steer_history, tool_binding: initial.tool_binding.clone(),
+                text: "${steer.payload}${resume_note}", history: steer_history, tool_binding: initial.tool_binding.clone(),
             }
             let steer_reply = match worker_exchange(config, claim, steer_request, .None) {
                 .Ok(reply) => reply,
@@ -462,8 +463,8 @@ priv fn run_graph_exchanges(
 }
 
 priv fn worker_history_text(text: str) -> str {
-    if text.len() <= 8192u64 { return text.clone() }
-    let boundary = 8192u64
+    if text.len() <= 49152u64 { return text.clone() }
+    let boundary = 49152u64
     while !text.is_char_boundary(boundary) { boundary -= 1u64 }
     text[0u64..boundary].clone()
 }

@@ -4,6 +4,10 @@
 
 Start coding only when the user explicitly asks for implementation. Keep questions, roadmap discussions, and planning requests within investigation and documentation. Wait for an explicit implementation command before editing source, tests, or build configuration, or delegating those changes to another agent.
 
+## Skip Client / UI work
+
+**Do NOT recommend, plan, or implement any UI or Client work under `apps/client`.** The Client UI will be rewritten from scratch later. Keep all proposals, plans, reviews, and implementations strictly focused on the headless backend (`apps/host-blood`), protocol contracts, skills, and evals unless the user explicitly asks to touch `apps/client`.
+
 ## Phase skills
 
 - Specify loads `grill-with-docs`, then `codebase-design`, then `to-spec` and `to-tickets`. Run `setup-matt-pocock-skills` first when the issue tracker is not yet configured.

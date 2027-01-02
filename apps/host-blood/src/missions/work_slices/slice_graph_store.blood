@@ -113,18 +113,34 @@ pub fn sync_slice_dependencies_tx(
     }
 }
 
-/// Load the global busy-project map across ALL Builds.
+/// Load the global busy-project map across ALL Builds, including parked
+/// attempts waiting on replies and requeued attempts, so `tip_commit` cannot
+/// advance underneath a parked Worker and cause `PinChanged` starvation.
 pub fn load_global_busy_projects_tx(tx: sql.Tx) -> Map<str, str> needs { sql.Db } fails { sql.Error } {
     let busy = Map.new<str, str>()
     let rows = tx.query_as<SgBusyProjectRow>(
         sql"SELECT project_id AS project_id, slice_id AS slice_id
             FROM blood_multi_slices
             WHERE state IN ('running','awaiting_integration')
+               OR (state='queued' AND attempt_id IS NOT NULL)
             ORDER BY updated_ms ASC, slice_id ASC",
     )?
     for row in rows.view_of() {
         if !busy.contains(row.project_id.clone()) {
             busy.insert(row.project_id.clone(), row.slice_id.clone())
+        }
+    }
+    if sg_table_exists(tx, "blood_graph_chat_parked")? {
+        let parked_rows = tx.query_as<SgBusyProjectRow>(
+            sql"SELECT s.project_id AS project_id, s.slice_id AS slice_id
+                FROM blood_graph_chat_parked p
+                JOIN blood_multi_slices s ON s.build_id=p.build_id AND s.slice_id=p.slice_id AND s.attempt_id=p.attempt_id
+                WHERE p.closing=0",
+        )?
+        for row in parked_rows.view_of() {
+            if !busy.contains(row.project_id.clone()) {
+                busy.insert(row.project_id.clone(), row.slice_id.clone())
+            }
         }
     }
     busy

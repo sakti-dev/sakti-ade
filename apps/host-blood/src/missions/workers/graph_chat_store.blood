@@ -2,7 +2,7 @@ namespace host_blood.missions.workers
 
 // Native graph Workers do not have Rust worker_runs or worker_control rows.
 // Keep their messages and provider outcomes in their own journal.
-priv const GRAPH_CHAT_SCHEMA: str = """
+pub const GRAPH_CHAT_SCHEMA: str = """
 CREATE TABLE IF NOT EXISTS blood_graph_chat (
     attempt_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, state TEXT NOT NULL
       CHECK(state IN ('open','closing','sealing','sealed'))
@@ -577,6 +577,16 @@ pub fn take_graph_chat(path: str, owner: GraphChatOwner) -> GraphChatStep needs 
                                   AND status='replied' LIMIT 1",
                         )?
                         if delivered is .Some(_) { return .Wait }
+                        if host_blood.missions.board.has_queued_board_steer_tx(
+                            tx, owner.build.clone(), owner.attempt.clone(), owner.generation,
+                        )? {
+                            return .Wait
+                        }
+                        if host_blood.missions.board.has_open_outbound_request_tx(
+                            tx, owner.build.clone(), "worker", owner.attempt.clone(),
+                        )? {
+                            return .Wait
+                        }
                     }
                     let _ = tx.exec(
                         sql"UPDATE blood_graph_chat SET state='sealed'
@@ -707,6 +717,11 @@ pub fn park_graph_chat(
                           AND status IN ('queued','dispatching') LIMIT 1",
                 )?
                 if pending is .Some(_) { return false }
+                if host_blood.missions.board.has_queued_board_steer_tx(
+                    tx, owner.build.clone(), owner.attempt.clone(), owner.generation,
+                )? {
+                    return false
+                }
                 let now = host_blood.util.now_ms().to_i64()
                 let _ = tx.exec(
                     sql"INSERT INTO blood_graph_chat_parked(
@@ -758,6 +773,19 @@ priv fn graph_chat_parked_row(tx: sql.Tx, attempt: str) -> Option<bool> needs {
 
 /// Requeue the same physical parked attempt after a chat message or Finish.
 /// The caller already owns the immediate writer transaction.
+/// Public wrapper so `board_store` can atomically wake a parked attempt
+/// when a `board_steer` (reply, receipt, failure, or Leader decision) arrives.
+pub fn wake_parked_attempt_for_board_tx(
+    tx: sql.Tx,
+    owner: GraphChatOwner,
+    ts_ms: u64,
+) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    wake_parked_graph_chat(tx, owner, ts_ms) catch {
+        ChatError.Stale => .None,
+        _ => .None,
+    }
+}
+
 priv fn wake_parked_graph_chat(
     tx: sql.Tx, owner: GraphChatOwner, ts_ms: u64,
 ) -> Option<u64> needs { sql.Db } fails { sql.Error, ChatError } {

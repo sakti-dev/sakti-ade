@@ -479,6 +479,21 @@ pub fn worker_message_leader(
                 )?
                 if existing is .Some(row) {
                     let .Some(turn_id) = row.turn_id else { fail CoordinationError.StoreUnavailable }
+                    let seq_num = if turn_id.starts_with("note-") { turn_id[5u64..turn_id.len()].clone() } else { "0".clone() }
+                    let note_rows = host_blood.db.sql_rows_tx(
+                        tx,
+                        "SELECT seq, thread_id, expect_reply FROM board_posts WHERE build_id=? AND request_id=? LIMIT 1",
+                        [sql.text(run.build_id.clone()), sql.text("note:${seq_num}")],
+                    )?
+                    if !note_rows.is_empty() {
+                        let bseq = host_blood.db.sql_int_at(note_rows, 0u64, 0u64) ?? 0i64
+                        let btid: Option<u64> = match host_blood.db.sql_int_at(note_rows, 0u64, 1u64) {
+                            .Some(v) if v >= 0i64 => .Some(v.to_u64()),
+                            _ => .None,
+                        }
+                        let bexpect = (host_blood.db.sql_int_at(note_rows, 0u64, 2u64) ?? 0i64) != 0i64
+                        return "{\"queued\":true,\"seq\":${bseq},\"thread_id\":${std.json.encode(btid)},\"awaiting_reply\":${std.json.encode(bexpect)},\"turn_id\":${std.json.encode(turn_id)}}"
+                    }
                     return "{\"queued\":true,\"delivered\":false,\"turn_id\":${std.json.encode(turn_id)}}"
                 }
                 let seq_raw = tx.scalar<i64>(
@@ -496,7 +511,7 @@ pub fn worker_message_leader(
                                ${run.attempt_id.clone()},$generation,${args.kind.clone()},${args.text.clone()},
                                ${turn_id.clone()},'queued',$created_ms)",
                 )?
-                host_blood.missions.board.mirror_leader_note_tx(
+                let mirror = host_blood.missions.board.mirror_leader_note_tx(
                     tx,
                     run.mission_id.clone(),
                     run.build_id.clone(),
@@ -508,7 +523,10 @@ pub fn worker_message_leader(
                     args.text.clone(),
                     ts_ms,
                 )?
-                "{\"queued\":true,\"delivered\":false,\"turn_id\":${std.json.encode(turn_id)}}"
+                match mirror {
+                    .Ok(res) => "{\"queued\":true,\"seq\":${res.seq},\"thread_id\":${std.json.encode(res.thread_id)},\"awaiting_reply\":${std.json.encode(res.awaiting_reply ?? false)},\"turn_id\":${std.json.encode(turn_id)}}",
+                    .Err(_) => "{\"queued\":true,\"delivered\":false,\"turn_id\":${std.json.encode(turn_id)}}",
+                }
             })?
         }
     } catch {
@@ -677,6 +695,12 @@ pub fn worker_complete(
                 host_blood.missions.board.drop_attempt_board_steers_tx(
                     tx, run.build_id.clone(), run.attempt_id.clone(),
                 )?
+                host_blood.missions.board.close_asker_requests_tx(
+                    tx, run.build_id.clone(), "worker", run.attempt_id.clone(), "worker_completed", ts_ms,
+                )?
+                host_blood.missions.board.settle_open_requests_receipt_tx(
+                    tx, run.build_id.clone(), "worker", run.attempt_id.clone(), .Some(run.slice_id.clone()), .None, ts_ms,
+                )?
                 result_json
             })?
         }
@@ -756,7 +780,7 @@ priv fn worker_board_post(
     args_json: str,
     ts_ms: u64,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if args_json.len() > 16384u64 { return .Err("invalid_request".clone()) }
+    if args_json.len() > 65536u64 { return .Err("invalid_request".clone()) }
     let args = std.json.decode<host_blood.missions.board.BoardPostArgs>(args_json) ?? return .Err("invalid_request".clone())
     let result = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
@@ -787,11 +811,13 @@ priv fn worker_board_read(
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if args_json.len() > 4096u64 { return .Err("invalid_request".clone()) }
     let args = std.json.decode<host_blood.missions.board.BoardReadArgs>(args_json) ?? return .Err("invalid_request".clone())
+    let now = host_blood.util.now_ms()
     let result = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
-            sql.tx(|mut tx: sql.Tx| -> Result<str, str> {
+            sql.tx_write(|mut tx: sql.Tx| -> Result<str, str> {
                 if !coord_live_worker(tx, run.clone())? { return .Err("stale_attempt".clone()) }
-                match host_blood.missions.board.board_read_tx(tx, run.build_id.clone(), args)? {
+                let reader = host_blood.missions.board.BoardReader { kind: "attempt", id: run.attempt_id.clone() }
+                match host_blood.missions.board.board_read_for_reader_tx(tx, run.build_id.clone(), args, .Some(reader), now)? {
                     .Ok(saved) => .Ok(std.json.encode(saved)),
                     .Err(code) => .Err(code),
                 }

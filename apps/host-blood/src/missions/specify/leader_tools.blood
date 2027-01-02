@@ -525,6 +525,9 @@ pub fn leader_worker_message(
                 sql.int(ts_ms.to_i64()),
             ],
         )?
+        host_blood.missions.board.settle_leader_direct_message_requests_tx(
+            tx, build_id.clone(), message.slice_id.clone(), ts_ms,
+        )?
         "{\"queued\":true,\"delivered\":false,\"request_id\":${std.json.encode(request_id)},\"reason\":\"next_safe_reply_only\"}"
             })?
         }
@@ -1041,6 +1044,14 @@ priv fn lt_manage_prepare(
                             sql.text(id.clone()),
                         ],
                     )?
+                    if lt_find_slice(slices.clone(), id.clone()) is .Some(s) {
+                        if s.attempt_id is .Some(att) {
+                            host_blood.missions.board.drop_attempt_board_steers_tx(tx, build_id.clone(), att)?
+                        }
+                    }
+                    host_blood.missions.board.settle_open_requests_failed_tx(
+                        tx, build_id.clone(), "worker", id.clone(), "user_cancelled", ts_ms,
+                    )?
                 }
                 let receipt = "{\"affected_slice_ids\":${lt_json_string_list(affected)},\"awaiting_worker_stop\":${lt_json_string_list(awaiting)}}"
                 lt_save_receipt(
@@ -1345,6 +1356,9 @@ priv fn lt_manage_prepare(
                 if target.attempt_id is .Some(ret_attempt) {
                     host_blood.missions.board.drop_attempt_board_steers_tx(
                         tx, build_id.clone(), ret_attempt,
+                    )?
+                    host_blood.missions.board.settle_open_requests_failed_tx(
+                        tx, build_id.clone(), "worker", target.id.clone(), "slice_retired", ts_ms,
                     )?
                 }
                 // Persist dependent rewires.
@@ -2115,7 +2129,7 @@ pub layer LeaderCoordinationTools(
             },
             "board.read" => {
                 match leader_board_read(
-                    db_path.clone(), build_id.clone(), call.args_json,
+                    db_path.clone(), mission_id.clone(), build_id.clone(), call.args_json, now,
                 ) {
                     .Ok(value) => lt_ok(value),
                     .Err(code) => lt_refused(code),
@@ -2134,7 +2148,7 @@ priv fn leader_board_post(
     ts_ms: u64,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if build_id.is_empty() { return .Err("leader_authority_denied".clone()) }
-    if args_json.len() > 16384u64 { return .Err("invalid_request".clone()) }
+    if args_json.len() > 65536u64 { return .Err("invalid_request".clone()) }
     let args = std.json.decode<host_blood.missions.board.BoardPostArgs>(args_json) ?? return .Err("invalid_request".clone())
     let result = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
@@ -2159,16 +2173,19 @@ priv fn leader_board_post(
 
 priv fn leader_board_read(
     db_path: str,
+    mission_id: str,
     build_id: str,
     args_json: str,
+    ts_ms: u64,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if build_id.is_empty() { return .Ok("{\"head_seq\":0,\"posts\":[]}".clone()) }
     if args_json.len() > 4096u64 { return .Err("invalid_request".clone()) }
     let args = std.json.decode<host_blood.missions.board.BoardReadArgs>(args_json) ?? return .Err("invalid_request".clone())
     let result = try {
         provide { sql.sqlite.Open(db_path, host_blood.db.db_open_options()) } {
-            sql.tx(|mut tx: sql.Tx| -> Result<str, str> {
-                match host_blood.missions.board.board_read_tx(tx, build_id.clone(), args)? {
+            sql.tx_write(|mut tx: sql.Tx| -> Result<str, str> {
+                let reader = host_blood.missions.board.BoardReader { kind: "leader", id: mission_id.clone() }
+                match host_blood.missions.board.board_read_for_reader_tx(tx, build_id.clone(), args, .Some(reader), ts_ms)? {
                     .Ok(saved) => .Ok(std.json.encode(saved)),
                     .Err(code) => .Err(code),
                 }

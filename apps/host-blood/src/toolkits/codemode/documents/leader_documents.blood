@@ -197,14 +197,32 @@ priv fn board_documents() -> Vec<ToolDeclaration> {
     [
         ToolDeclaration {
             name: "board.post", r#namespace: .Some("board"),
-            summary: "Post a durable Build board entry (discovery, warning, contract_note, blocker, question, or leader-only decision).",
-            input_schema: r#"{"type":"object","properties":{"request_id":{"type":"string"},"kind":{"type":"string","enum":["discovery","warning","contract_note","blocker","question","decision"]},"title":{"type":"string","maxLength":120},"summary":{"type":"string","maxLength":400},"details":{"type":"string","maxLength":8192},"paths":{"type":"array","items":{"type":"string"},"maxItems":16},"mentions":{"type":"array","items":{"type":"string"},"maxItems":16}},"required":["request_id","kind","title","summary"],"additionalProperties":false}"#,
+            summary: "Post a durable Build board entry (discovery, warning, contract_note, blocker, question, or leader-only decision). request_id is optional (auto-generated). Use expect_reply: true when asking leader for an opinion/decision and end your turn to wait; use wake: false for passive discoveries. Do NOT send thanks/acknowledgement replies. Replies to open requests pass in_reply_to.",
+            input_schema: r#"{"type":"object","properties":{"request_id":{"type":"string"},"kind":{"type":"string","enum":["discovery","warning","contract_note","blocker","question","decision"]},"title":{"type":"string","maxLength":240},"summary":{"type":"string","maxLength":4096},"details":{"type":"string","maxLength":49152},"paths":{"type":"array","items":{"type":"string"},"maxItems":16},"mentions":{"type":"array","items":{"type":"string"},"maxItems":16},"thread_id":{"type":"integer","minimum":1},"in_reply_to":{"type":"integer","minimum":1},"expect_reply":{"type":"boolean"},"wake":{"type":"boolean"}},"required":["kind","title","summary"],"additionalProperties":false}"#,
             omit_project_for_single_project: true,
         },
         ToolDeclaration {
             name: "board.read", r#namespace: .Some("board"),
-            summary: "Read Build board posts (overflow details or history lookup). Never poll when empty.",
-            input_schema: r#"{"type":"object","properties":{"after_seq":{"type":"integer","minimum":0},"ids":{"type":"array","items":{"type":"integer","minimum":1}},"kind":{"type":"string"},"path_prefix":{"type":"string"},"slice_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}"#,
+            summary: "Read Build board posts (threads, overflow details, or unread catch-up). Use unread_only: true without subset filters to advance your read cursor. Never poll in a loop.",
+            input_schema: r#"{"type":"object","properties":{"after_seq":{"type":"integer","minimum":0},"ids":{"type":"array","items":{"type":"integer","minimum":1}},"kind":{"type":"string"},"kinds":{"type":"array","items":{"type":"string"}},"thread_id":{"type":"integer","minimum":1},"path_prefix":{"type":"string"},"slice_id":{"type":"string"},"unread_only":{"type":"boolean"},"mark_read":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}"#,
+            omit_project_for_single_project: true,
+        },
+        ToolDeclaration {
+            name: "worker.update_todos", r#namespace: .Some("worker"),
+            summary: "Update the current Worker slice checklist items (id, text, required, status, optional reason).",
+            input_schema: r#"{"type":"object","properties":{"todos":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"},"required":{"type":"boolean"},"status":{"type":"string","enum":["pending","in_progress","done","skipped"]},"reason":{"type":["string","null"]}},"required":["id","text","required","status"],"additionalProperties":false}}},"required":["todos"],"additionalProperties":false}"#,
+            omit_project_for_single_project: true,
+        },
+        ToolDeclaration {
+            name: "worker.complete", r#namespace: .Some("worker"),
+            summary: "Seal the current Worker slice worktree checkpoint with final report, acceptance check results, and optional passive board_notes. Do NOT call while waiting on an open expect_reply.",
+            input_schema: r#"{"type":"object","properties":{"report":{"type":"string"},"checks":{"type":"array","items":{"type":"object"}},"board_notes":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["discovery","warning","contract_note","blocker","question"]},"title":{"type":"string"},"summary":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}}},"required":["kind","title","summary"],"additionalProperties":false}}},"required":["report"],"additionalProperties":false}"#,
+            omit_project_for_single_project: true,
+        },
+        ToolDeclaration {
+            name: "worker.message_leader", r#namespace: .Some("worker"),
+            summary: "Deprecated alias over board.post targeting leader. Prefer board.post({ kind, title, summary, mentions: ['leader'], expect_reply: true }).",
+            input_schema: r#"{"type":"object","properties":{"kind":{"type":"string","enum":["progress","question","blocker"]},"text":{"type":"string","maxLength":4096}},"required":["kind","text"],"additionalProperties":false}"#,
             omit_project_for_single_project: true,
         },
     ]
